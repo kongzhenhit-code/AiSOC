@@ -64,6 +64,7 @@ from app.connectors.github import GitHubConnector
 from app.connectors.gitlab import GitLabConnector
 from app.connectors.google_workspace import GoogleWorkspaceConnector
 from app.connectors.greynoise import GreyNoiseConnector
+from app.connectors.hids_waf_rasp_audit import HidsWafRaspAuditConnector
 from app.connectors.huntress import HuntressConnector
 from app.connectors.imperva import ImpervaConnector
 from app.connectors.jira_connector import JiraConnector
@@ -172,6 +173,7 @@ _CONNECTOR_CLASSES: tuple[type[BaseConnector], ...] = (
     GitLabConnector,
     GoogleWorkspaceConnector,
     GreyNoiseConnector,
+    HidsWafRaspAuditConnector,
     HuntressConnector,
     ImpervaConnector,
     JiraConnector,
@@ -308,6 +310,7 @@ __all__ = [
     "GCPSCCConnector",
     "GitHubConnector",
     "GoogleWorkspaceConnector",
+    "HidsWafRaspAuditConnector",
     "HuntressConnector",
     "JiraConnector",
     "KubernetesAuditConnector",

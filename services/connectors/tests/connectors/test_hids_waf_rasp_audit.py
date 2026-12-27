@@ -719,3 +719,130 @@ async def test_vendor_envelopes_flow_through_webhook_and_severity_filter() -> No
     families = [o["product_family"] for o in out]
     assert families == ["waf", "waf", "waf"]
     assert all(o["severity"] in ("high", "critical") for o in out)
+
+
+# ── OpenRASP v1 JSON attack logs ────────────────────────────────────────
+# Field names verified against the OpenRASP v1.3 official log documentation
+# (event_type, attack_type, plugin_message, plugin_confidence,
+# intercept_state, attack_source, request_id, url/path, server_hostname,
+# target, event_time, attack_params).
+
+OPENRASP_RECORD = {
+    "event_type": "attack",
+    "attack_type": "sql_userinput",
+    "plugin_name": "java_builtin_plugin",
+    "plugin_message": "SQL injection - MySQL query from http parameter \"id\"",
+    "plugin_confidence": 100,
+    "plugin_algorithm": "sql_userinput",
+    "intercept_state": "block",
+    "attack_source": "203.0.113.50",
+    "client_ip": "",
+    "request_id": "d65f0a1cf2e24951b3eb34ed25378e75",
+    "request_method": "get",
+    "url": "http://127.0.0.1:8080/item?id=1%27%20or%201=1",
+    "path": "/item",
+    "server_hostname": "shop-host",
+    "target": "127.0.0.1",
+    "attack_params": {"id": "1' or 1=1"},
+    "event_time": "2026-12-27T10:00:00+0800",
+}
+
+
+def test_openrasp_attack_log_decoded_as_rasp() -> None:
+    out = _connector().normalize(dict(OPENRASP_RECORD))
+    assert out["product_family"] == "rasp"
+    assert out["severity"] == "high"  # intercept_state=block
+    assert out["src_ip"] == "203.0.113.50"
+    assert out["hostname"] == "shop-host"
+    assert out["request_id"] == "d65f0a1cf2e24951b3eb34ed25378e75"
+    assert out["uri"].startswith("http://127.0.0.1:8080/item?id=")
+    # Flat raw.attack_type wins the title slot (same precedence as other
+    # envelopes); the plugin message and parsed parameters land in description.
+    assert out["title"] == "[RASP] sql_userinput"
+    assert "SQL injection" in out["description"]
+    assert "id=1' or 1=1" in out["description"]
+    assert out["created_at"] == "2026-12-27T10:00:00+0800"
+    assert out["mitre_techniques"] == ["T1190"]
+    assert out["external_id"].startswith("rasp-")
+
+
+def test_openrasp_attack_technique_mapping_is_prefix_tolerant() -> None:
+    for attack_type, expected in [
+        ("xss_userinput", ["T1189"]),
+        ("command_userinput", ["T1059"]),
+        ("directory", ["T1083"]),
+        ("readFile", ["T1083"]),
+        ("ssrf", ["T1090"]),
+        ("include", ["T1105"]),
+        ("ognl", ["T1203"]),
+        ("webshell", ["T1505.003"]),
+    ]:
+        rec = dict(OPENRASP_RECORD)
+        rec["attack_type"] = attack_type
+        assert _connector().normalize(rec)["mitre_techniques"] == expected, attack_type
+
+
+def test_openrasp_unmapped_attack_types_yield_no_technique() -> None:
+    # No defensible ATT&CK mapping -> empty list rather than a guess.
+    for attack_type in ["sql_exception", "fileUpload", "webdav", "xxe",
+                        "response", "policy_alarm"]:
+        rec = dict(OPENRASP_RECORD)
+        rec["attack_type"] = attack_type
+        assert _connector().normalize(rec)["mitre_techniques"] == []
+
+
+def test_openrasp_severity_from_intercept_state_and_confidence() -> None:
+    rec = dict(OPENRASP_RECORD)
+    rec["intercept_state"] = "log"
+    assert _connector().normalize(rec)["severity"] == "medium"
+    rec.pop("intercept_state")
+    assert _connector().normalize(rec)["severity"] == "medium"  # conf 100
+    rec["plugin_confidence"] = 40
+    assert _connector().normalize(rec)["severity"] == "low"
+    rec["plugin_confidence"] = "not-a-number"
+    assert _connector().normalize(rec)["severity"] == "low"
+
+
+def test_openrasp_missing_confidence_and_state_is_low() -> None:
+    rec = dict(OPENRASP_RECORD)
+    rec.pop("intercept_state")
+    rec.pop("plugin_confidence")
+    assert _connector().normalize(rec)["severity"] == "low"
+
+
+def test_openrasp_policy_baseline_not_claimed_as_attack() -> None:
+    policy = {"event_type": "security_policy",
+              "message": "should not start with root", "policy_id": "3002"}
+    assert _connector().normalize(policy)["product_family"] == "hids"
+
+
+def test_openrasp_requires_attack_markers() -> None:
+    # event_type "attack" alone, with none of the RASP fields, is not claimed.
+    bare = {"event_type": "attack"}
+    assert _connector().normalize(bare)["product_family"] == "hids"
+    # A generic request log with event_type "request" is also untouched.
+    req = {"event_type": "request", "attack_type": "sql", "url": "/x",
+           "request_id": "r1"}
+    assert _connector().normalize(req)["product_family"] == "hids"
+
+
+def test_openrasp_fallback_title_and_path_only() -> None:
+    rec = {"event_type": "attack", "attack_type": "ssrf",
+           "intercept_state": "block", "path": "/fetch"}
+    out = _connector().normalize(rec)
+    assert out["product_family"] == "rasp"
+    assert out["title"] == "[RASP] ssrf"
+    assert out["description"] == "OpenRASP ssrf"
+    assert out["uri"] == "/fetch"
+    assert out["src_ip"] is None
+
+
+def test_openrasp_project_to_ocsf() -> None:
+    c = _connector()
+    event = c.to_ocsf_finding(c.normalize(dict(OPENRASP_RECORD)))
+    assert event["class_uid"] == 2004
+    assert event["finding_info"]["types"] == ["rasp"]
+    assert event["finding_info"]["attacks"] == [{"technique": {"uid": "T1190"}}]
+    obs = {o["name"]: o["value"] for o in event["observables"]}
+    assert obs["src_endpoint.ip"] == "203.0.113.50"
+    assert obs["device.hostname"] == "shop-host"

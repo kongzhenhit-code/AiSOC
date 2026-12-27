@@ -35,11 +35,13 @@ Design notes
 * **Correlation identity is explicit.** ``request_id`` / ``src_ip`` / ``hostname``
   are surfaced so fusion can join a WAF block, a RASP detection and a HIDS
   alert that describe the same attack across three sensors.
-* **Native WAF envelopes are decoded.** Three common raw payloads are
+* **Native WAF/RASP envelopes are decoded.** Four common raw payloads are
   unpacked without a pre-processor: ModSecurity v3 JSON audit records
   (``transaction.*``), AWS WAF web-ACL logs (``httpRequest`` /
-  ``terminatingRuleId`` / ``ruleGroupList``) and Cloudflare Logpush
-  ``firewall_events`` (``ClientIP`` / ``RayID`` / ``Action``). Field names and
+  ``terminatingRuleId`` / ``ruleGroupList``), Cloudflare Logpush
+  ``firewall_events`` (``ClientIP`` / ``RayID`` / ``Action``) and OpenRASP v1
+  JSON attack logs (``event_type: "attack"``, ``attack_type``,
+  ``intercept_state``, ``attack_source``, ``plugin_message``). Field names and
   value semantics were checked against the vendors' documentation and samples
   on 2026-12-27. Action-derived WAF severity (block → high, challenge →
   medium, count/log → low, allow → info) is only a fallback when the product
@@ -571,10 +573,126 @@ def _cloudflare_firewall_view(raw: dict[str, Any]) -> dict[str, Any] | None:
     }
 
 
+# OpenRASP attack_type -> attack-class label already present in
+# _ATTACK_TECHNIQUES. OpenRASP v1.3 attack logs name the plugin/algorithm that
+# fired (official log doc: event_type "attack", attack_type e.g. "xss_userinput",
+# "sql_userinput", "command_userinput"; built-in types "directory", "readFile",
+# "ssrf", "include", "ognl", "deserialization", "webshell"). Only types with a
+# defensible ATT&CK class are listed; sql_exception, fileUpload, webdav, xxe,
+# response etc. stay unmapped instead of being force-fitted.
+_OPENRASP_ATTACK_CLASS: dict[str, str] = {
+    "sql": "sql_injection",
+    "sqli": "sql_injection",
+    "xss": "xss",
+    "command": "command_injection",
+    "rce": "rce",
+    "ognl": "deserialization",
+    "deserialization": "deserialization",
+    "directory": "path_traversal",
+    "readfile": "path_traversal",
+    "writefile": "path_traversal",
+    "deletefile": "path_traversal",
+    "rename": "path_traversal",
+    "include": "file_inclusion",
+    "ssrf": "ssrf",
+    "webshell": "web_shell",
+}
+
+
+def _openrasp_labels(attack_type: Any) -> list[str]:
+    """Attack-class label for an OpenRASP attack_type, or [] if not mappable."""
+    text = str(attack_type or "").strip().lower()
+    if not text or text.startswith("sql_exception"):
+        return []
+    token = text.split("_", 1)[0]
+    label = _OPENRASP_ATTACK_CLASS.get(token)
+    return [label] if label else []
+
+
+def _openrasp_severity(raw: dict[str, Any]) -> str:
+    """Tier an OpenRASP attack log.
+
+    OpenRASP attack records carry no severity field; the agent's own verdict is
+    ``intercept_state`` (``block`` when the request was stopped, ``log`` when
+    only reported). ``block`` is the product's strongest signal and maps to
+    high; ``log`` maps to medium. When intercept_state is absent we fall back
+    to ``plugin_confidence`` (0-100, the detection plugin's self-reported
+    confidence): >=80 medium, otherwise low.
+    """
+    state = _norm_key(raw.get("intercept_state"))
+    if state == "block":
+        return "high"
+    if state in ("log", "ignore", "monitor"):
+        return "medium"
+    confidence = raw.get("plugin_confidence")
+    if confidence not in (None, ""):
+        try:
+            value = float(confidence)
+        except (TypeError, ValueError):
+            value = None
+        if value is not None:
+            return "medium" if value >= 80 else "low"
+    return "low"
+
+
+def _openrasp_view(raw: dict[str, Any]) -> dict[str, Any] | None:
+    """Decode an OpenRASP (v1.x) JSON attack log record.
+
+    Shape verified against the OpenRASP v1.3 official log documentation
+    (log_format): event_type "attack"; attack_type; plugin_name;
+    plugin_message; plugin_confidence; plugin_algorithm; intercept_state
+    ("block"/"log"); attack_source (client IP); request_id; request_method;
+    url / path; server_hostname; target; event_time; attack_params; header.
+    Policy-baseline records (event_type "security_policy"/"policy_alarm") are
+    not attack logs and are deliberately not decoded here.
+    """
+    if _norm_key(raw.get("event_type")) != "attack":
+        return None
+    attack_type = raw.get("attack_type")
+    if not isinstance(attack_type, str) or not attack_type.strip():
+        return None
+    if not any(raw.get(key) not in (None, "", {}, []) for key in
+               ("plugin_message", "plugin_name", "attack_params",
+                "intercept_state", "request_id")):
+        return None
+    message = raw.get("plugin_message")
+    title = str(_first(message, raw.get("plugin_name"),
+                       f"OpenRASP {attack_type}"))
+    parts: list[str] = []
+    if message not in (None, ""):
+        parts.append(str(message))
+    params = raw.get("attack_params")
+    if isinstance(params, dict) and params:
+        pieces: list[str] = []
+        for key, value in list(params.items())[:4]:
+            if isinstance(value, (list, tuple)):
+                value = ",".join(str(item) for item in value)
+            elif isinstance(value, dict):
+                value = str(value)
+            pieces.append(f"{key}={str(value)[:80]}")
+        if pieces:
+            parts.append("params: " + ", ".join(pieces))
+    description = "; ".join(parts) or f"OpenRASP {attack_type}"
+    return {
+        "family": "rasp",
+        "src_ip": _first(raw.get("attack_source"), raw.get("client_ip")),
+        "hostname": _first(raw.get("server_hostname"), raw.get("target")),
+        "request_id": raw.get("request_id"),
+        "uri": _first(raw.get("url"), raw.get("path")),
+        "rule_id": None,
+        "title": title,
+        "description": description[:500],
+        "severity": _openrasp_severity(raw),
+        "labels": _openrasp_labels(attack_type),
+        "created_at": raw.get("event_time"),
+        "event_id": None,
+    }
+
+
 def _vendor_view(raw: dict[str, Any]) -> dict[str, Any] | None:
-    """First recognised native WAF envelope in ``raw``, or None."""
+    """First recognised native WAF/RASP envelope in ``raw``, or None."""
     for extractor in (_modsecurity_view, _aws_waf_view,
-                      _cloudflare_firewall_view):
+                      _cloudflare_firewall_view, _openrasp_view):
         view = extractor(raw)
         if view:
             return view
@@ -755,7 +873,14 @@ class HidsWafRaspAuditConnector(BaseConnector):
                 return str(vendor["severity"])
             return "info"
         if family == "rasp":
-            return _RASP_SEVERITY.get(label, "info")
+            if label in _RASP_SEVERITY:
+                return _RASP_SEVERITY[label]
+            # Native RASP records (e.g. OpenRASP) carry no severity label;
+            # the vendor envelope derives one from the agent's own verdict
+            # (intercept_state / plugin_confidence).
+            if vendor and vendor.get("severity"):
+                return str(vendor["severity"])
+            return "info"
         mapped = _HIDS_SEVERITY.get(label)
         if mapped:
             return mapped

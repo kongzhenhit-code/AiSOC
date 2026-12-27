@@ -180,6 +180,7 @@ _WAF_SEVERITY = {
     "info": "info",
     "informational": "info",
     "notice": "info",
+    "debug": "info",
     # ModSecurity/CRS anomaly scores are numeric; handled separately below.
 }
 _RASP_SEVERITY = {
@@ -425,6 +426,7 @@ def _modsecurity_view(raw: dict[str, Any]) -> dict[str, Any] | None:
     title = None
     labels: list[str] = []
     severity_codes: list[int] = []
+    severity_labels: list[str] = []
     description_parts: list[str] = []
     for message in messages:
         details = _dict(message.get("details"))
@@ -441,13 +443,22 @@ def _modsecurity_view(raw: dict[str, Any]) -> dict[str, Any] | None:
             tag_text = str(tag).strip()
             if tag_text.lower().startswith("attack-"):
                 labels.append(tag_text[len("attack-"):])
-        code = _int_or_none(details.get("severity"))
+        raw_severity = details.get("severity")
+        code = _int_or_none(raw_severity)
         if code is not None:
             severity_codes.append(code)
+        else:
+            # Some ModSecurity v3 builds log a textual label ("WARNING",
+            # "CRITICAL") instead of the numeric code.
+            label_tier = _WAF_SEVERITY.get(_norm_key(raw_severity))
+            if label_tier:
+                severity_labels.append(label_tier)
 
     severity = None
     if severity_codes:
         severity = _MODSEC_SEVERITY.get(min(severity_codes))
+    elif severity_labels:
+        severity = max(severity_labels, key=_SEVERITY_ORDER.index)
     return {
         "family": "waf",
         "src_ip": tx.get("client_ip"),
@@ -483,6 +494,15 @@ def _aws_waf_rule_tokens(raw: dict[str, Any]) -> list[str]:
         for rule in _list(group.get("nonTerminatingMatchingRules")):
             if isinstance(rule, dict) and isinstance(rule.get("ruleId"), str):
                 tokens.append(rule["ruleId"])
+        for label in _list(group.get("labels")):
+            if isinstance(label, dict) and isinstance(label.get("name"), str):
+                tokens.append(label["name"])
+    # AWS WAF labels are namespaced strings such as
+    # "awswaf:managed:aws:sql-database:SQLi_Body"; they name the rule family
+    # that fired even when the rule id itself is opaque.
+    for label in _list(raw.get("labels")):
+        if isinstance(label, dict) and isinstance(label.get("name"), str):
+            tokens.append(label["name"])
     for rule in _list(raw.get("nonTerminatingMatchingRules")):
         if isinstance(rule, dict) and isinstance(rule.get("ruleId"), str):
             tokens.append(rule["ruleId"])

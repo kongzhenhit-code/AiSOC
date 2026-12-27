@@ -873,3 +873,53 @@ def test_waf_notice_remains_info_for_backward_compat() -> None:
     out = HidsWafRaspAuditConnector(product_type="waf").normalize(
         {"title": "allowed", "severity": "notice"})
     assert out["severity"] == "info"
+
+
+def test_aws_waf_top_level_labels_map_to_attack_class() -> None:
+    record = {
+        "webaclId": "arn:aws:wafv2:us-east-1:1:regional/webacl/shop/abc",
+        "terminatingRuleId": "custom-rule-42",
+        "action": "BLOCK",
+        "labels": [{"name": "awswaf:managed:aws:sql-database:SQLi_Body"}],
+        "httpRequest": {"clientIp": "203.0.113.10", "uri": "/login"},
+    }
+    out = _connector().normalize(record)
+    assert out["mitre_techniques"] == ["T1190"]
+
+
+def test_aws_waf_rule_group_labels_map_to_attack_class() -> None:
+    record = {
+        "webaclId": "arn:aws:wafv2:us-east-1:1:regional/webacl/shop/abc",
+        "terminatingRuleId": "custom-rule-7",
+        "action": "COUNT",
+        "ruleGroupList": [{
+            "ruleGroupId": "AWS#AWSManagedRulesSQLiRuleSet",
+            "labels": [{"name": "awswaf:managed:aws:sql-database:SQLi_QueryArguments"}],
+            "nonTerminatingMatchingRules": [{"ruleId": "SQLi_QueryArguments"}],
+        }],
+        "httpRequest": {"clientIp": "203.0.113.11", "uri": "/q"},
+    }
+    out = _connector().normalize(record)
+    assert out["mitre_techniques"] == ["T1190"]
+
+
+def test_modsec_json_textual_severity_label() -> None:
+    raw = {"transaction": {
+        "client_ip": "203.0.113.20",
+        "request": {"uri": "/a", "headers": {}},
+        "messages": [{"message": "SQL Injection", "details": {
+            "ruleId": "942100", "severity": "WARNING", "tags": ["attack-sqli"]}}],
+    }}
+    out = _connector().normalize(raw)
+    assert out["severity"] == "medium"
+
+
+def test_modsec_json_numeric_string_severity_still_wins() -> None:
+    raw = {"transaction": {
+        "client_ip": "203.0.113.21",
+        "request": {"uri": "/b", "headers": {}},
+        "messages": [{"message": "SQL Injection", "details": {
+            "ruleId": "942100", "severity": "2", "tags": ["attack-sqli"]}}],
+    }}
+    out = _connector().normalize(raw)
+    assert out["severity"] == "critical"

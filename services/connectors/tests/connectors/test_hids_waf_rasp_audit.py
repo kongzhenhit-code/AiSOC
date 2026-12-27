@@ -238,3 +238,240 @@ async def test_test_connection_shape() -> None:
     assert result["success"] is True
     assert result["connector"] == "hids_waf_rasp_audit"
     assert result["secret_configured"] is True
+
+
+# ------------------- CRS rule-id block inference (WAF) --------------------
+#
+# Block → attack class comes from the CRS rule file names, verified against
+# https://github.com/coreruleset/coreruleset/tree/main/rules on 2026-12-27.
+
+
+@pytest.mark.parametrize(
+    ("rule_id", "expected"),
+    [
+        ("942100", ["T1190"]),   # REQUEST-942-APPLICATION-ATTACK-SQLI
+        ("941100", ["T1189"]),   # REQUEST-941-APPLICATION-ATTACK-XSS
+        ("932100", ["T1203"]),   # REQUEST-932-APPLICATION-ATTACK-RCE
+        ("930100", ["T1083"]),   # REQUEST-930-APPLICATION-ATTACK-LFI
+        ("931100", ["T1105"]),   # REQUEST-931-APPLICATION-ATTACK-RFI
+        ("933100", ["T1190"]),   # REQUEST-933-APPLICATION-ATTACK-PHP
+        ("913100", ["T1595"]),   # REQUEST-913-SCANNER-DETECTION
+        ("944100", ["T1203"]),   # REQUEST-944-APPLICATION-ATTACK-JAVA
+        ("955100", ["T1505.003"]),  # RESPONSE-955-WEB-SHELLS
+        (942100, ["T1190"]),     # numeric ids are accepted too
+    ],
+)
+def test_crs_rule_id_block_infers_technique(rule_id, expected: list[str]) -> None:
+    out = _connector().normalize({"product_type": "waf", "rule_id": rule_id, "uri": "/x"})
+    assert out["mitre_techniques"] == expected
+
+
+@pytest.mark.parametrize(
+    "rule_id",
+    [
+        "920100",      # protocol enforcement: no defensible technique
+        "949110",      # blocking evaluation, not an attack class
+        "999999",      # exclusion block
+        "123456",      # outside the CRS-reserved range
+        "9421",        # too short
+        "9421000",     # too long
+        "CRS-942100",  # prefixed, not a bare id
+        "",
+        None,
+    ],
+)
+def test_unmapped_rule_id_yields_empty_not_guess(rule_id) -> None:
+    out = _connector().normalize({"product_type": "waf", "rule_id": rule_id, "uri": "/x"})
+    assert out["mitre_techniques"] == []
+
+
+def test_explicit_attack_label_wins_over_rule_id_block() -> None:
+    out = _connector().normalize(
+        {"product_type": "waf", "rule_id": "942100", "attack_type": "xss", "uri": "/x"}
+    )
+    assert out["mitre_techniques"] == ["T1189"]
+
+
+def test_rule_id_inference_is_waf_only() -> None:
+    # A HIDS event that happens to carry a numeric id must not inherit WAF rules.
+    out = _connector().normalize({"product_type": "hids", "rule_id": "942100"})
+    assert out["mitre_techniques"] == []
+
+
+def test_event_type_uses_nested_rule_id() -> None:
+    out = _connector().normalize({"product_type": "waf", "rule": {"id": "942100"}, "uri": "/x"})
+    assert out["event_type"] == "waf.942100"
+    assert out["mitre_techniques"] == ["T1190"]
+
+
+# ------------------ vendor-published MITRE ids are authoritative ------------
+
+
+def test_vendor_mitre_ids_preferred_over_inference() -> None:
+    out = _connector().normalize(
+        {
+            "product_type": "waf",
+            "rule_id": "942100",
+            "attack_type": "xss",
+            "rule": {"mitre": {"id": ["T1059.001", "T1190"]}},
+        }
+    )
+    assert out["mitre_techniques"] == ["T1059.001", "T1190"]
+
+
+def test_vendor_mitre_ids_from_findings_schema() -> None:
+    out = _connector().normalize(
+        {"product_type": "hids", "wazuh": {"rule": {"mitre": {"technique": {"id": ["T1543"]}}}}}
+    )
+    assert out["mitre_techniques"] == ["T1543"]
+
+
+def test_vendor_mitre_ids_deduped_and_validated() -> None:
+    out = _connector().normalize(
+        {
+            "product_type": "hids",
+            "mitre_techniques": ["t1190", "T1190", "not-a-technique", "TA0001", "T1059.001"],
+        }
+    )
+    assert out["mitre_techniques"] == ["T1190", "T1059.001"]
+
+
+def test_malformed_vendor_ids_fall_back_to_labels() -> None:
+    out = _connector().normalize(
+        {"product_type": "hids", "mitre_techniques": ["garbage"], "attack_type": "rootkit"}
+    )
+    assert out["mitre_techniques"] == ["T1014"]
+
+
+# --------------------- Wazuh/OSSEC numeric rule levels ----------------------
+#
+# Bands follow the 4.x classification table (0-16), verified against
+# https://documentation.wazuh.com/4.9/user-manual/ruleset/rules/rules-classification.html
+
+
+@pytest.mark.parametrize(
+    ("level", "expected"),
+    [
+        (0, "info"),        # ignored
+        (2, "info"),        # system notification
+        (3, "low"),         # authorised event
+        (5, "low"),         # user generated error
+        (6, "low"),         # low relevance attack
+        (7, "medium"),      # "bad word" matching
+        (10, "medium"),     # multiple user errors
+        (11, "medium"),     # integrity checking warning
+        (12, "high"),       # high importance event
+        (14, "high"),       # high importance security event
+        (15, "critical"),   # severe attack
+        (16, "critical"),   # documented maximum
+        ("12", "high"),     # stringified numbers
+        ("15", "critical"),
+    ],
+)
+def test_wazuh_numeric_level_bands(level, expected: str) -> None:
+    out = _connector().normalize({"product_type": "hids", "level": level})
+    assert out["severity"] == expected
+
+
+def test_wazuh_nested_rule_level_used() -> None:
+    out = _connector().normalize({"product_type": "hids", "rule": {"level": 15}})
+    assert out["severity"] == "critical"
+
+
+def test_wazuh_flattened_dotted_key_used() -> None:
+    out = _connector().normalize({"product_type": "hids", "rule.level": 13})
+    assert out["severity"] == "high"
+
+
+def test_wazuh_explicit_label_wins_over_numeric_level() -> None:
+    out = _connector().normalize({"product_type": "hids", "severity": "low", "rule": {"level": 15}})
+    assert out["severity"] == "low"
+
+
+def test_non_numeric_unknown_level_stays_info() -> None:
+    assert _connector().normalize({"product_type": "hids", "level": "mystery"})["severity"] == "info"
+    assert _connector().normalize({"product_type": "hids", "level": -3})["severity"] == "info"
+    assert _connector().normalize({"product_type": "hids", "level": True})["severity"] == "info"
+
+
+def test_numeric_level_does_not_change_waf_or_rasp_ladders() -> None:
+    assert _connector().normalize({"product_type": "waf", "level": 15})["severity"] == "info"
+    assert _connector().normalize({"product_type": "rasp", "level": 15})["severity"] == "info"
+
+
+def test_level_zero_is_not_swallowed_by_falsy_check() -> None:
+    # 0 is a real level ("ignored"), not a missing value.
+    out = _connector().normalize({"product_type": "hids", "level": 0, "rule": {"level": 15}})
+    assert out["severity"] == "info"
+
+
+# ------------------------- nested envelope fields ---------------------------
+
+
+def test_wazuh_nested_identity_fields_surface() -> None:
+    out = _connector().normalize(
+        {
+            "product_type": "hids",
+            "rule": {"level": 12, "id": "5710", "description": "sshd: brute force attempt"},
+            "agent": {"name": "web01"},
+            "data": {"srcip": "203.0.113.9", "srcuser": "root"},
+            "timestamp": "2026-12-27T00:00:00Z",
+        }
+    )
+    assert out["title"] == "[HIDS] sshd: brute force attempt"
+    assert out["hostname"] == "web01"
+    assert out["src_ip"] == "203.0.113.9"
+    assert out["actor"] == "root"
+    assert out["severity"] == "high"
+    assert out["event_type"] == "hids.5710"
+    assert out["created_at"] == "2026-12-27T00:00:00Z"
+
+
+def test_flat_fields_win_over_nested_fallbacks() -> None:
+    out = _connector().normalize(
+        {
+            "product_type": "hids",
+            "title": "explicit title",
+            "hostname": "flat-host",
+            "src_ip": "198.51.100.1",
+            "rule": {"description": "nested description"},
+            "agent": {"name": "nested-agent"},
+            "data": {"srcip": "203.0.113.9"},
+        }
+    )
+    assert out["title"] == "[HIDS] explicit title"
+    assert out["hostname"] == "flat-host"
+    assert out["src_ip"] == "198.51.100.1"
+
+
+def test_nested_waf_uri_and_request_id() -> None:
+    out = _connector().normalize(
+        {
+            "product_type": "waf",
+            "rule_id": "941100",
+            "data": {"url": "/search?q=<script>", "request_id": "req-9"},
+        }
+    )
+    assert out["uri"] == "/search?q=<script>"
+    assert out["request_id"] == "req-9"
+
+
+def test_missing_nested_paths_do_not_raise() -> None:
+    out = _connector().normalize({"product_type": "hids", "rule": "not-a-dict", "agent": None})
+    assert out["severity"] == "info"
+    assert out["hostname"] is None
+    assert out["mitre_techniques"] == []
+
+
+@pytest.mark.asyncio
+async def test_numeric_level_respects_minimum_severity_filter() -> None:
+    c = _connector(minimum_severity="high")
+    c.ingest_webhook(
+        [
+            {"product_type": "hids", "rule": {"level": 15}},
+            {"product_type": "hids", "rule": {"level": 7}},
+            {"product_type": "hids", "rule": {"level": 12}},
+        ]
+    )
+    out = await c.fetch_alerts()
+    assert {o["severity"] for o in out} == {"critical", "high"}

@@ -25,7 +25,13 @@ Design notes
   connectors follow.
 * **MITRE ATT&CK hints are best-effort and additive.** They are attached as
   ``mitre_techniques`` for the investigation agent; an unmapped event simply
-  carries an empty list rather than a guess.
+  carries an empty list rather than a guess. Precedence is: ids the product
+  itself published (Wazuh ``rule.mitre.id``) > explicit attack-class labels >
+  the OWASP CRS rule-id block (942xxx SQLi, 941xxx XSS, 932xxx RCE, ...).
+* **Native severity ladders are honoured.** Wazuh/OSSEC numeric rule levels
+  (0-16) are banded onto the five tiers instead of being flattened to ``info``,
+  and nested envelopes (``rule.level``, ``agent.name``, ``data.srcip``) are read
+  as well as their flattened ``"rule.level"`` form.
 * **Correlation identity is explicit.** ``request_id`` / ``src_ip`` / ``hostname``
   are surfaced so fusion can join a WAF block, a RASP detection and a HIDS
   alert that describe the same attack across three sensors.
@@ -38,6 +44,7 @@ from __future__ import annotations
 
 import hashlib
 import hmac
+import re
 from datetime import UTC, datetime
 from typing import Any
 
@@ -85,7 +92,45 @@ _ATTACK_TECHNIQUES: dict[str, tuple[str, ...]] = {
     "exfiltration": ("T1041",),
     "persistence": ("T1543",),
     "lateral_movement": ("T1021",),
+    "scanner_detection": ("T1595",),
+    "active_scanning": ("T1595",),
+    "php_injection": ("T1190",),
 }
+
+# OWASP CRS rule-id blocks → attack class. Derived from the rule file names in
+# the CRS repository (verified 2026-12-27 against
+# https://github.com/coreruleset/coreruleset/tree/main/rules):
+#   REQUEST-913-SCANNER-DETECTION, REQUEST-930-APPLICATION-ATTACK-LFI,
+#   REQUEST-931-APPLICATION-ATTACK-RFI, REQUEST-932-APPLICATION-ATTACK-RCE,
+#   REQUEST-933-APPLICATION-ATTACK-PHP, REQUEST-941-APPLICATION-ATTACK-XSS,
+#   REQUEST-942-APPLICATION-ATTACK-SQLI, REQUEST-944-APPLICATION-ATTACK-JAVA,
+#   RESPONSE-955-WEB-SHELLS.
+# Blocks with no defensible technique mapping (911 method enforcement, 920/921
+# protocol, 922 multipart, 934 generic, 943 session fixation, 949/959 blocking
+# evaluation, 950-956 data leakage, 980 correlation, 9xx admin/exclusions) are
+# deliberately absent: an unmapped rule yields no technique rather than a guess.
+_CRS_RULE_ATTACK_CLASS: dict[str, str] = {
+    "913": "scanner_detection",
+    "930": "lfi",
+    "931": "rfi",
+    "932": "rce",
+    "933": "php_injection",
+    "941": "xss",
+    "942": "sqli",
+    "944": "rce",
+    "955": "web_shell",
+}
+
+# Wazuh/OSSEC numeric rule levels. The 4.x classification table
+# (https://documentation.wazuh.com/4.9/user-manual/ruleset/rules/rules-classification.html)
+# spans 0-16: 0 ignored, 2 system notification, 3 authorised events, 4-5 system/
+# user errors with no security relevance, 6 low-relevance attack, 7-11 events
+# that "may have security relevance" up to integrity/rootcheck warnings,
+# 12-14 high-importance events indicating an attack, 15+ severe attack needing
+# immediate attention. Grouped onto AiSOC's five tiers accordingly.
+_WAZUH_LEVEL_BANDS = ((2, "info"), (6, "low"), (11, "medium"), (14, "high"))
+
+_TECHNIQUE_ID_RE = re.compile(r"^T\d{4}(?:\.\d{3})?$")
 
 # Severity ladders per family. Each maps the vendor's own label onto AiSOC's
 # five tiers. A distinct top tier is kept distinct (see module docstring).
@@ -149,6 +194,93 @@ def _crs_anomaly_severity(score: Any) -> str:
     if value >= 2:
         return "medium"
     return "info"
+
+
+def _nested(raw: dict[str, Any], path: str) -> Any:
+    """Read a dotted path from a nested envelope, or a flat dotted key.
+
+    Wazuh/OSSEC alerts nest their metadata (``rule.level``, ``agent.name``,
+    ``data.srcip``); some forwarders flatten the same keys to ``"rule.level"``.
+    Both shapes are accepted. A missing path returns ``None`` — never a guess.
+    """
+    if path in raw:
+        return raw[path]
+    node: Any = raw
+    for part in path.split("."):
+        if not isinstance(node, dict) or part not in node:
+            return None
+        node = node[part]
+    return node
+
+
+def _first(*values: Any) -> Any:
+    """First value that is neither None nor an empty string."""
+    for value in values:
+        if value is not None and value != "":
+            return value
+    return None
+
+
+def _wazuh_level_severity(level: Any) -> str | None:
+    """Map a numeric Wazuh/OSSEC rule level to a tier, or None if not numeric."""
+    if isinstance(level, bool):
+        return None
+    if isinstance(level, (int, float)):
+        value = int(level)
+    else:
+        text = str(level or "").strip()
+        if not text.isdigit():
+            return None
+        value = int(text)
+    if value < 0:
+        return None
+    for ceiling, tier in _WAZUH_LEVEL_BANDS:
+        if value <= ceiling:
+            return tier
+    return "critical"
+
+
+def _crs_rule_techniques(rule_id: Any) -> list[str]:
+    """Infer ATT&CK hints from a six-digit OWASP CRS rule id.
+
+    Only ids in the CRS-reserved 9xxxxx block are considered, and only blocks
+    with a documented attack class (see :data:`_CRS_RULE_ATTACK_CLASS`). Anything
+    else — vendor-specific ids, prefixed strings, unknown blocks — yields an
+    empty list.
+    """
+    text = str(rule_id or "").strip()
+    if len(text) != 6 or not text.isdigit() or not text.startswith("9"):
+        return []
+    attack_class = _CRS_RULE_ATTACK_CLASS.get(text[:3])
+    if not attack_class:
+        return []
+    return list(_ATTACK_TECHNIQUES.get(attack_class, ()))
+
+
+def _vendor_techniques(raw: dict[str, Any]) -> list[str]:
+    """Collect ATT&CK technique ids the product itself published.
+
+    Wazuh 4.x alerts carry ``rule.mitre.id``; the Sigma-based findings schema
+    carries ``wazuh.rule.mitre.technique.id``. Vendor-supplied ids are
+    authoritative and are preferred over any inference this connector makes.
+    Only well-formed technique ids are accepted.
+    """
+    found: list[str] = []
+    sources = (
+        raw.get("mitre_techniques"),
+        _nested(raw, "rule.mitre.id"),
+        _nested(raw, "rule.mitre.technique.id"),
+        _nested(raw, "wazuh.rule.mitre.technique.id"),
+        _nested(raw, "mitre.technique.id"),
+    )
+    for source in sources:
+        values = source if isinstance(source, (list, tuple)) else [source]
+        for value in values:
+            if isinstance(value, str):
+                candidate = value.strip().upper()
+                if _TECHNIQUE_ID_RE.match(candidate) and candidate not in found:
+                    found.append(candidate)
+    return found
 
 
 class HidsWafRaspAuditConnector(BaseConnector):
@@ -309,16 +441,29 @@ class HidsWafRaspAuditConnector(BaseConnector):
         return "hids"
 
     def _severity(self, family: str, raw: dict[str, Any]) -> str:
-        label = _norm_key(raw.get("severity") or raw.get("level") or raw.get("priority"))
+        level = _first(raw.get("severity"), raw.get("level"), raw.get("priority"),
+                       _nested(raw, "rule.level"))
+        label = _norm_key(level)
         if family == "waf":
             if raw.get("anomaly_score") is not None and label not in _WAF_SEVERITY:
                 return _crs_anomaly_severity(raw.get("anomaly_score"))
             return _WAF_SEVERITY.get(label, "info")
         if family == "rasp":
             return _RASP_SEVERITY.get(label, "info")
-        return _HIDS_SEVERITY.get(label, "info")
+        mapped = _HIDS_SEVERITY.get(label)
+        if mapped:
+            return mapped
+        # HIDS products (Wazuh/OSSEC) publish a numeric rule level rather than a
+        # label; map it instead of silently flattening every alert to info.
+        numeric = _wazuh_level_severity(level)
+        return numeric if numeric else "info"
 
-    def _techniques(self, raw: dict[str, Any]) -> list[str]:
+    def _techniques(self, raw: dict[str, Any], family: str = "auto") -> list[str]:
+        # The product's own ATT&CK mapping wins: it is authoritative and more
+        # specific than anything inferred here.
+        vendor = _vendor_techniques(raw)
+        if vendor:
+            return vendor
         labels: list[Any] = []
         for key in ("attack_type", "attack_class", "category", "rule_category", "classification"):
             value = raw.get(key)
@@ -335,20 +480,39 @@ class HidsWafRaspAuditConnector(BaseConnector):
             for tech in _ATTACK_TECHNIQUES.get(_norm_key(label), ()):
                 if tech not in seen:
                     seen.append(tech)
-        return seen
+        if seen:
+            return seen
+        # Last resort for WAF telemetry that only carries a CRS rule id: the
+        # rule-id block names the attack class (942xxx SQLi, 941xxx XSS, ...).
+        if family == "waf":
+            rule_id = _first(raw.get("rule_id"), _nested(raw, "rule.id"))
+            return _crs_rule_techniques(rule_id)
+        return []
 
     def normalize(self, raw: dict[str, Any]) -> dict[str, Any]:
         family = self._detect_family(raw)
         severity = self._severity(family, raw)
-        techniques = self._techniques(raw)
+        techniques = self._techniques(raw, family)
 
-        title = raw.get("title") or raw.get("rule_name") or raw.get("attack_type") or raw.get("message") or f"{family.upper()} event"
-        description = raw.get("description") or raw.get("output") or raw.get("message") or ""
-        hostname = raw.get("hostname") or raw.get("host") or raw.get("agent_name")
-        src_ip = raw.get("src_ip") or raw.get("client_ip") or raw.get("remote_addr") or raw.get("source_ip")
-        request_id = raw.get("request_id") or raw.get("transaction_id") or raw.get("trace_id")
-        uri = raw.get("uri") or raw.get("url") or raw.get("request_uri")
-        actor = raw.get("user") or raw.get("actor") or raw.get("username")
+        rule_id = _first(raw.get("rule_id"), _nested(raw, "rule.id"))
+        title = _first(
+            raw.get("title"), raw.get("rule_name"), raw.get("attack_type"),
+            raw.get("message"), _nested(raw, "rule.description"),
+            f"{family.upper()} event",
+        )
+        description = _first(raw.get("description"), raw.get("output"),
+                             raw.get("message"), _nested(raw, "rule.description"),
+                             _nested(raw, "full_log"), "")
+        hostname = _first(raw.get("hostname"), raw.get("host"), raw.get("agent_name"),
+                          _nested(raw, "agent.name"))
+        src_ip = _first(raw.get("src_ip"), raw.get("client_ip"), raw.get("remote_addr"),
+                        raw.get("source_ip"), _nested(raw, "data.srcip"))
+        request_id = _first(raw.get("request_id"), raw.get("transaction_id"),
+                            raw.get("trace_id"), _nested(raw, "data.request_id"))
+        uri = _first(raw.get("uri"), raw.get("url"), raw.get("request_uri"),
+                     _nested(raw, "data.url"), _nested(raw, "data.uri"))
+        actor = _first(raw.get("user"), raw.get("actor"), raw.get("username"),
+                       _nested(raw, "data.srcuser"))
 
         event_id = raw.get("id") or raw.get("uuid") or raw.get("event_id")
         if not event_id:
@@ -371,7 +535,7 @@ class HidsWafRaspAuditConnector(BaseConnector):
             "uri": uri,
             "product_family": family,
             "mitre_techniques": techniques,
-            "event_type": f"{family}.{_norm_key(raw.get('attack_type') or raw.get('rule_id') or 'event')}",
+            "event_type": f"{family}.{_norm_key(_first(raw.get('attack_type'), rule_id, 'event'))}",
             "raw_event": raw,
-            "created_at": raw.get("time") or raw.get("timestamp") or raw.get("@timestamp"),
+            "created_at": _first(raw.get("time"), raw.get("timestamp"), raw.get("@timestamp")),
         }

@@ -35,6 +35,16 @@ Design notes
 * **Correlation identity is explicit.** ``request_id`` / ``src_ip`` / ``hostname``
   are surfaced so fusion can join a WAF block, a RASP detection and a HIDS
   alert that describe the same attack across three sensors.
+* **Native WAF envelopes are decoded.** Three common raw payloads are
+  unpacked without a pre-processor: ModSecurity v3 JSON audit records
+  (``transaction.*``), AWS WAF web-ACL logs (``httpRequest`` /
+  ``terminatingRuleId`` / ``ruleGroupList``) and Cloudflare Logpush
+  ``firewall_events`` (``ClientIP`` / ``RayID`` / ``Action``). Field names and
+  value semantics were checked against the vendors' documentation and samples
+  on 2026-12-27. Action-derived WAF severity (block → high, challenge →
+  medium, count/log → low, allow → info) is only a fallback when the product
+  publishes no severity of its own; ModSecurity numeric severities (0-7) and
+  its ``attack-*`` tags are used directly.
 * **Push-driven, like Falco.** ``fetch_alerts`` drains an in-memory buffer that
   the inbound webhook fills; production swaps the buffer for a durable queue
   without changing the normalisation contract.
@@ -283,6 +293,293 @@ def _vendor_techniques(raw: dict[str, Any]) -> list[str]:
     return found
 
 
+# ModSecurity v3 serialises rule severity as a 0-7 numeric code
+# (0 EMERGENCY, 1 ALERT, 2 CRITICAL, 3 ERROR, 4 WARNING, 5 NOTICE, 6 INFO,
+# 7 DEBUG); verified from a CRS JSON audit record where a CRITICAL SQLi rule
+# (942260) is logged as ``"severity": "2"``. Mapped onto AiSOC's five tiers.
+_MODSEC_SEVERITY = {
+    0: "critical",
+    1: "critical",
+    2: "critical",
+    3: "high",
+    4: "medium",
+    5: "low",
+    6: "info",
+    7: "info",
+}
+
+# Fallback severity when a WAF only publishes the action it took. This is a
+# connector policy (documented in the module docstring), not a vendor label:
+# a block/close is a confirmed enforcement, a challenge is suspicious, a
+# count/log is telemetry-only, and an allow is informational.
+_AWS_ACTION_SEVERITY = {
+    "block": "high",
+    "captcha": "medium",
+    "challenge": "medium",
+    "count": "low",
+    "allow": "info",
+}
+_CF_ACTION_SEVERITY = {
+    "block": "high",
+    "connectionclose": "high",
+    "challenge": "medium",
+    "jschallenge": "medium",
+    "managedchallenge": "medium",
+    "precursorinterstitialpageissued": "medium",
+    "log": "low",
+    "challengesolved": "low",
+    "challengebypassed": "low",
+    "jschallengesolved": "low",
+    "jschallengebypassed": "low",
+    "managedchallengenoninteractivesolved": "low",
+    "managedchallengeinteractivesolved": "low",
+    "managedchallengebypassed": "low",
+    "precursorinterstitialpagesolved": "low",
+    "precursorinterstitialpagebypassed": "low",
+    "precursorinterstitialpageissuancewithheld": "low",
+    "allow": "info",
+    "bypass": "info",
+}
+
+# AWS WAF managed / custom rule names are descriptive; only unambiguous
+# substrings are mapped. Anything else yields no attack class (no guessing).
+_AWS_RULE_NAME_HINTS = (
+    ("sqli", "sqli"),
+    ("crosssitescripting", "xss"),
+    ("xss", "xss"),
+    ("genericlfi", "lfi"),
+    ("lfi", "lfi"),
+    ("ssrf", "ssrf"),
+    ("php", "php_injection"),
+    ("rfi", "rfi"),
+)
+_AWS_MATCH_CONDITION_LABELS = {
+    "sql_injection": "sqli",
+    "xss": "xss",
+}
+
+
+def _dict(value: Any) -> dict[str, Any]:
+    return value if isinstance(value, dict) else {}
+
+
+def _list(value: Any) -> list[Any]:
+    return value if isinstance(value, list) else []
+
+
+def _int_or_none(value: Any) -> int | None:
+    if isinstance(value, bool):
+        return None
+    if isinstance(value, int):
+        return value
+    text = str(value or "").strip()
+    return int(text) if text.isdigit() else None
+
+
+def _header_host(headers: Any) -> str | None:
+    """Host header from either a mapping (ModSecurity) or name/value list (AWS)."""
+    if isinstance(headers, dict):
+        for key, value in headers.items():
+            if str(key).strip().lower() == "host" and value:
+                return str(value)
+        return None
+    for entry in _list(headers):
+        if not isinstance(entry, dict):
+            continue
+        if _norm_key(entry.get("name")) == "host" and entry.get("value"):
+            return str(entry.get("value"))
+    return None
+
+
+def _modsecurity_view(raw: dict[str, Any]) -> dict[str, Any] | None:
+    """Decode a ModSecurity v3 JSON audit record (``{"transaction": {...}}``)."""
+    tx = raw.get("transaction")
+    if not isinstance(tx, dict):
+        return None
+    if not any(key in tx for key in ("client_ip", "request", "messages")):
+        return None
+    request = _dict(tx.get("request"))
+    messages = [m for m in _list(tx.get("messages")) if isinstance(m, dict)]
+
+    rule_id = None
+    title = None
+    labels: list[str] = []
+    severity_codes: list[int] = []
+    description_parts: list[str] = []
+    for message in messages:
+        details = _dict(message.get("details"))
+        rid = details.get("ruleId")
+        if rule_id is None and rid not in (None, ""):
+            rule_id = rid
+        text = message.get("message")
+        if title is None and text:
+            title = str(text)
+        if text:
+            description_parts.append(
+                f"{text} [rule {rid}]" if rid not in (None, "") else str(text))
+        for tag in _list(details.get("tags")):
+            tag_text = str(tag).strip()
+            if tag_text.lower().startswith("attack-"):
+                labels.append(tag_text[len("attack-"):])
+        code = _int_or_none(details.get("severity"))
+        if code is not None:
+            severity_codes.append(code)
+
+    severity = None
+    if severity_codes:
+        severity = _MODSEC_SEVERITY.get(min(severity_codes))
+    return {
+        "family": "waf",
+        "src_ip": tx.get("client_ip"),
+        "hostname": _header_host(request.get("headers")),
+        "request_id": tx.get("unique_id"),
+        "uri": request.get("uri"),
+        "rule_id": rule_id,
+        "title": title,
+        "description": "; ".join(description_parts[:3]) or None,
+        "severity": severity,
+        "labels": labels,
+        "created_at": None,
+        "event_id": tx.get("unique_id"),
+    }
+
+
+def _aws_waf_rule_tokens(raw: dict[str, Any]) -> list[str]:
+    """Rule / rule-group / condition names present in an AWS WAF log record."""
+    tokens: list[str] = []
+    for key in ("terminatingRuleId", "webaclId"):
+        value = raw.get(key)
+        if isinstance(value, str) and value:
+            tokens.append(value)
+    for group in _list(raw.get("ruleGroupList")):
+        if not isinstance(group, dict):
+            continue
+        for key in ("ruleGroupId",):
+            if isinstance(group.get(key), str):
+                tokens.append(group[key])
+        terminating = _dict(group.get("terminatingRule"))
+        if isinstance(terminating.get("ruleId"), str):
+            tokens.append(terminating["ruleId"])
+        for rule in _list(group.get("nonTerminatingMatchingRules")):
+            if isinstance(rule, dict) and isinstance(rule.get("ruleId"), str):
+                tokens.append(rule["ruleId"])
+    for rule in _list(raw.get("nonTerminatingMatchingRules")):
+        if isinstance(rule, dict) and isinstance(rule.get("ruleId"), str):
+            tokens.append(rule["ruleId"])
+    for detail in _list(raw.get("terminatingRuleMatchDetails")):
+        if isinstance(detail, dict) and detail.get("conditionType"):
+            tokens.append(str(detail["conditionType"]))
+    return tokens
+
+
+def _aws_timestamp(raw: dict[str, Any]) -> str | None:
+    """AWS WAF ``timestamp`` is epoch milliseconds; normalise to ISO-8601."""
+    ts = raw.get("timestamp")
+    if ts is None:
+        return None
+    if isinstance(ts, (int, float)) and not isinstance(ts, bool):
+        try:
+            return datetime.fromtimestamp(ts / 1000.0, UTC).isoformat()
+        except (OverflowError, OSError, ValueError):
+            return None
+    return str(ts) or None
+
+
+def _aws_waf_view(raw: dict[str, Any]) -> dict[str, Any] | None:
+    """Decode an AWS WAF web-ACL log record (``httpRequest`` envelope)."""
+    request = raw.get("httpRequest")
+    if not isinstance(request, dict):
+        return None
+    if not any(key in raw for key in ("webaclId", "terminatingRuleId",
+                                      "terminatingRuleType", "ruleGroupList",
+                                      "action")):
+        return None
+    action = _norm_key(raw.get("action"))
+    rule_id = _first(raw.get("terminatingRuleId"))
+    labels: list[str] = []
+    for detail in _list(raw.get("terminatingRuleMatchDetails")):
+        if isinstance(detail, dict):
+            label = _AWS_MATCH_CONDITION_LABELS.get(_norm_key(
+                detail.get("conditionType")))
+            if label and label not in labels:
+                labels.append(label)
+    for token in _aws_waf_rule_tokens(raw):
+        compact = re.sub(r"[^a-z0-9]", "", str(token).lower())
+        for needle, label in _AWS_RULE_NAME_HINTS:
+            if needle in compact and label not in labels:
+                labels.append(label)
+    title = f"AWS WAF {action or 'event'}"
+    if rule_id:
+        title = f"{title} by {rule_id}"
+    description = "; ".join(
+        f"{key}={raw.get(key)}"
+        for key in ("action", "terminatingRuleType", "webaclId")
+        if raw.get(key) not in (None, ""))
+    return {
+        "family": "waf",
+        "src_ip": request.get("clientIp"),
+        "hostname": _header_host(request.get("headers")),
+        "request_id": request.get("requestId"),
+        "uri": request.get("uri"),
+        "rule_id": rule_id,
+        "title": title,
+        "description": description or None,
+        "severity": _AWS_ACTION_SEVERITY.get(action),
+        "labels": labels,
+        "created_at": _aws_timestamp(raw),
+        "event_id": None,
+    }
+
+
+def _cloudflare_firewall_view(raw: dict[str, Any]) -> dict[str, Any] | None:
+    """Decode a Cloudflare Logpush ``firewall_events`` record."""
+    action = raw.get("Action")
+    if not isinstance(action, str) or "ClientIP" not in raw:
+        return None
+    if not any(key in raw for key in ("RayID", "Kind", "RuleID", "Source",
+                                      "ClientRequestHost", "ClientRequestPath",
+                                      "ClientRequestURI")):
+        return None
+    uri = _first(raw.get("ClientRequestURI"))
+    if not uri:
+        path = raw.get("ClientRequestPath")
+        query = raw.get("ClientRequestQuery")
+        if path:
+            uri = f"{path}?{query}" if query else str(path)
+    action_key = _norm_key(action)
+    description = raw.get("Description")
+    if not description:
+        parts = [f"action={action}"]
+        for key in ("Source", "RuleID", "ClientRequestHost"):
+            if raw.get(key) not in (None, ""):
+                parts.append(f"{_norm_key(key)}={raw.get(key)}")
+        description = "; ".join(parts)
+    return {
+        "family": "waf",
+        "src_ip": raw.get("ClientIP"),
+        "hostname": raw.get("ClientRequestHost"),
+        "request_id": raw.get("RayID"),
+        "uri": uri,
+        "rule_id": raw.get("RuleID"),
+        "title": str(raw.get("Description") or f"Cloudflare firewall {action}"),
+        "description": str(description),
+        "severity": _CF_ACTION_SEVERITY.get(action_key),
+        "labels": [],
+        "created_at": raw.get("Datetime") or raw.get("EdgeStartTimestamp"),
+        "event_id": None,
+    }
+
+
+def _vendor_view(raw: dict[str, Any]) -> dict[str, Any] | None:
+    """First recognised native WAF envelope in ``raw``, or None."""
+    for extractor in (_modsecurity_view, _aws_waf_view,
+                      _cloudflare_firewall_view):
+        view = extractor(raw)
+        if view:
+            return view
+    return None
+
+
 class HidsWafRaspAuditConnector(BaseConnector):
     """Unified log-audit connector for HIDS, WAF and RASP security products."""
 
@@ -427,12 +724,15 @@ class HidsWafRaspAuditConnector(BaseConnector):
 
     # ----------------------- normalize --------------------------
 
-    def _detect_family(self, raw: dict[str, Any]) -> str:
+    def _detect_family(self, raw: dict[str, Any],
+                       vendor: dict[str, Any] | None = None) -> str:
         if self._product_type != "auto":
             return self._product_type
         declared = _norm_key(raw.get("product_type") or raw.get("sensor") or raw.get("source_type"))
         if declared in ("hids", "waf", "rasp"):
             return declared
+        if vendor is not None:
+            return str(vendor.get("family") or "waf")
         # Heuristic fallback from characteristic fields.
         if raw.get("rasp_type") or (raw.get("attack_type") and raw.get("stacktrace")):
             return "rasp"
@@ -440,14 +740,19 @@ class HidsWafRaspAuditConnector(BaseConnector):
             return "waf"
         return "hids"
 
-    def _severity(self, family: str, raw: dict[str, Any]) -> str:
+    def _severity(self, family: str, raw: dict[str, Any],
+                  vendor: dict[str, Any] | None = None) -> str:
         level = _first(raw.get("severity"), raw.get("level"), raw.get("priority"),
                        _nested(raw, "rule.level"))
         label = _norm_key(level)
         if family == "waf":
-            if raw.get("anomaly_score") is not None and label not in _WAF_SEVERITY:
+            if label in _WAF_SEVERITY:
+                return _WAF_SEVERITY[label]
+            if raw.get("anomaly_score") is not None:
                 return _crs_anomaly_severity(raw.get("anomaly_score"))
-            return _WAF_SEVERITY.get(label, "info")
+            if vendor and vendor.get("severity"):
+                return str(vendor["severity"])
+            return "info"
         if family == "rasp":
             return _RASP_SEVERITY.get(label, "info")
         mapped = _HIDS_SEVERITY.get(label)
@@ -458,13 +763,14 @@ class HidsWafRaspAuditConnector(BaseConnector):
         numeric = _wazuh_level_severity(level)
         return numeric if numeric else "info"
 
-    def _techniques(self, raw: dict[str, Any], family: str = "auto") -> list[str]:
+    def _techniques(self, raw: dict[str, Any], family: str = "auto",
+                    vendor_view: dict[str, Any] | None = None) -> list[str]:
         # The product's own ATT&CK mapping wins: it is authoritative and more
         # specific than anything inferred here.
         vendor = _vendor_techniques(raw)
         if vendor:
             return vendor
-        labels: list[Any] = []
+        labels: list[Any] = list(vendor_view.get("labels") or ()) if vendor_view else []
         for key in ("attack_type", "attack_class", "category", "rule_category", "classification"):
             value = raw.get(key)
             if isinstance(value, list):
@@ -485,36 +791,44 @@ class HidsWafRaspAuditConnector(BaseConnector):
         # Last resort for WAF telemetry that only carries a CRS rule id: the
         # rule-id block names the attack class (942xxx SQLi, 941xxx XSS, ...).
         if family == "waf":
-            rule_id = _first(raw.get("rule_id"), _nested(raw, "rule.id"))
+            rule_id = _first(raw.get("rule_id"), _nested(raw, "rule.id"),
+                             vendor_view.get("rule_id") if vendor_view else None)
             return _crs_rule_techniques(rule_id)
         return []
 
     def normalize(self, raw: dict[str, Any]) -> dict[str, Any]:
-        family = self._detect_family(raw)
-        severity = self._severity(family, raw)
-        techniques = self._techniques(raw, family)
+        vendor = _vendor_view(raw)
+        family = self._detect_family(raw, vendor)
+        severity = self._severity(family, raw, vendor)
+        techniques = self._techniques(raw, family, vendor)
+        view = vendor or {}
 
-        rule_id = _first(raw.get("rule_id"), _nested(raw, "rule.id"))
+        rule_id = _first(raw.get("rule_id"), _nested(raw, "rule.id"),
+                         view.get("rule_id"))
         title = _first(
             raw.get("title"), raw.get("rule_name"), raw.get("attack_type"),
             raw.get("message"), _nested(raw, "rule.description"),
-            f"{family.upper()} event",
+            view.get("title"), f"{family.upper()} event",
         )
         description = _first(raw.get("description"), raw.get("output"),
                              raw.get("message"), _nested(raw, "rule.description"),
-                             _nested(raw, "full_log"), "")
+                             _nested(raw, "full_log"), view.get("description"), "")
         hostname = _first(raw.get("hostname"), raw.get("host"), raw.get("agent_name"),
-                          _nested(raw, "agent.name"))
+                          _nested(raw, "agent.name"), view.get("hostname"))
         src_ip = _first(raw.get("src_ip"), raw.get("client_ip"), raw.get("remote_addr"),
-                        raw.get("source_ip"), _nested(raw, "data.srcip"))
+                        raw.get("source_ip"), _nested(raw, "data.srcip"),
+                        view.get("src_ip"))
         request_id = _first(raw.get("request_id"), raw.get("transaction_id"),
-                            raw.get("trace_id"), _nested(raw, "data.request_id"))
+                            raw.get("trace_id"), _nested(raw, "data.request_id"),
+                            view.get("request_id"))
         uri = _first(raw.get("uri"), raw.get("url"), raw.get("request_uri"),
-                     _nested(raw, "data.url"), _nested(raw, "data.uri"))
+                     _nested(raw, "data.url"), _nested(raw, "data.uri"),
+                     view.get("uri"))
         actor = _first(raw.get("user"), raw.get("actor"), raw.get("username"),
                        _nested(raw, "data.srcuser"))
 
-        event_id = raw.get("id") or raw.get("uuid") or raw.get("event_id")
+        event_id = (raw.get("id") or raw.get("uuid") or raw.get("event_id")
+                    or view.get("event_id"))
         if not event_id:
             digest = hashlib.sha256(
                 f"{family}|{raw.get('time', '')}|{title}|{src_ip}|{request_id}".encode("utf-8")
@@ -537,5 +851,6 @@ class HidsWafRaspAuditConnector(BaseConnector):
             "mitre_techniques": techniques,
             "event_type": f"{family}.{_norm_key(_first(raw.get('attack_type'), rule_id, 'event'))}",
             "raw_event": raw,
-            "created_at": _first(raw.get("time"), raw.get("timestamp"), raw.get("@timestamp")),
+            "created_at": _first(raw.get("time"), raw.get("@timestamp"),
+                                 view.get("created_at"), raw.get("timestamp")),
         }

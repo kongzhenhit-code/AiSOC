@@ -475,3 +475,247 @@ async def test_numeric_level_respects_minimum_severity_filter() -> None:
     )
     out = await c.fetch_alerts()
     assert {o["severity"] for o in out} == {"critical", "high"}
+
+
+# ------------------- native WAF vendor envelopes -------------------
+# Field names come from vendor docs/serializers checked 2026-12-27:
+# ModSecurity v3 JSON audit samples, AWS WAF logging-fields.html, Cloudflare
+# Logpush firewall_events dataset.
+
+MODSEC_RECORD = {
+    "transaction": {
+        "client_ip": "10.0.2.100",
+        "unique_id": "166578148570.017695",
+        "request": {
+            "method": "POST",
+            "uri": "/login",
+            "headers": {"Host": "localhost:8080", "User-Agent": "curl/7.82.0"},
+        },
+        "response": {"http_code": 403},
+        "messages": [
+            {
+                "message": "Invalid character in request",
+                "details": {
+                    "ruleId": "920273",
+                    "severity": "2",
+                    "tags": ["modsecurity", "attack-protocol"],
+                },
+            },
+            {
+                "message": "SQL Injection Attack Detected via libinjection",
+                "details": {
+                    "ruleId": "942100",
+                    "severity": "2",
+                    "tags": ["attack-sqli", "OWASP_CRS"],
+                },
+            },
+        ],
+    }
+}
+
+
+def _modsec_with_severity(code: str) -> dict:
+    return {
+        "transaction": {
+            "client_ip": "10.0.0.1",
+            "request": {"uri": "/x"},
+            "messages": [
+                {"message": "m", "details": {"ruleId": "942100", "severity": code}}
+            ],
+        }
+    }
+
+
+def test_modsecurity_record_normalised() -> None:
+    out = _connector().normalize(MODSEC_RECORD)
+    assert out["product_family"] == "waf"
+    assert out["src_ip"] == "10.0.2.100"
+    assert out["hostname"] == "localhost:8080"
+    assert out["request_id"] == "166578148570.017695"
+    assert out["uri"] == "/login"
+    assert out["severity"] == "critical"
+    assert out["title"] == "[WAF] Invalid character in request"
+    assert out["event_type"] == "waf.920273"
+    assert out["mitre_techniques"] == ["T1190"]
+    assert "942100" in out["description"]
+    assert out["external_id"] == "waf-166578148570.017695"
+
+
+@pytest.mark.parametrize(
+    ("code", "expected"),
+    [("0", "critical"), ("2", "critical"), ("3", "high"), ("4", "medium"),
+     ("5", "low"), ("6", "info"), ("7", "info")],
+)
+def test_modsecurity_numeric_severity_mapping(code: str, expected: str) -> None:
+    assert _connector().normalize(_modsec_with_severity(code))["severity"] == expected
+
+
+def test_modsecurity_without_messages_is_safe() -> None:
+    out = _connector().normalize(
+        {"transaction": {"client_ip": "192.0.2.5", "request": {"uri": "/"}}}
+    )
+    assert out["product_family"] == "waf"
+    assert out["severity"] == "info"
+    assert out["mitre_techniques"] == []
+    assert out["title"] == "[WAF] WAF event"
+
+
+AWS_WAF_RECORD = {
+    "timestamp": 1735000000123,
+    "webaclId": "arn:aws:wafv2:us-east-1:123456789012:regional/webacl/shop/abc",
+    "terminatingRuleId": "AWS-AWSManagedRulesCommonRuleSet",
+    "terminatingRuleType": "MANAGED_RULE_GROUP",
+    "action": "BLOCK",
+    "ruleGroupList": [
+        {
+            "ruleGroupId": "AWS#AWSManagedRulesCommonRuleSet",
+            "terminatingRule": {
+                "ruleId": "CrossSiteScripting_BODY",
+                "action": "BLOCK",
+            },
+        }
+    ],
+    "httpRequest": {
+        "clientIp": "203.0.113.7",
+        "uri": "/search",
+        "requestId": "req-123",
+        "headers": [{"name": "Host", "value": "shop.example.com"}],
+    },
+}
+
+
+def test_aws_waf_record_normalised() -> None:
+    out = _connector().normalize(AWS_WAF_RECORD)
+    assert out["product_family"] == "waf"
+    assert out["src_ip"] == "203.0.113.7"
+    assert out["hostname"] == "shop.example.com"
+    assert out["request_id"] == "req-123"
+    assert out["uri"] == "/search"
+    assert out["severity"] == "high"
+    assert out["mitre_techniques"] == ["T1189"]
+    assert out["title"] == "[WAF] AWS WAF block by AWS-AWSManagedRulesCommonRuleSet"
+    expected_ts = datetime.fromtimestamp(1735000000.123, UTC).isoformat()
+    assert out["created_at"] == expected_ts
+
+
+def test_aws_waf_match_details_condition_type_maps_sqli() -> None:
+    record = {
+        "webaclId": "arn:aws:wafv2:us-east-1:1:regional/webacl/shop/abc",
+        "terminatingRuleId": "AWS-AWSManagedRulesSQLiRuleSet",
+        "action": "BLOCK",
+        "terminatingRuleMatchDetails": [{"conditionType": "SQL_INJECTION"}],
+        "httpRequest": {"clientIp": "203.0.113.8", "uri": "/q", "requestId": "r1"},
+    }
+    out = _connector().normalize(record)
+    assert out["mitre_techniques"] == ["T1190"]
+
+
+@pytest.mark.parametrize(
+    ("action", "expected"),
+    [("BLOCK", "high"), ("CAPTCHA", "medium"), ("CHALLENGE", "medium"),
+     ("COUNT", "low"), ("ALLOW", "info")],
+)
+def test_aws_waf_action_severity_fallback(action: str, expected: str) -> None:
+    record = {
+        "webaclId": "arn:aws:wafv2:us-east-1:1:regional/webacl/shop/abc",
+        "terminatingRuleId": "Default_Action",
+        "action": action,
+        "httpRequest": {"clientIp": "203.0.113.8", "uri": "/q"},
+    }
+    assert _connector().normalize(record)["severity"] == expected
+
+
+def test_aws_waf_unknown_rule_does_not_guess_technique() -> None:
+    record = {
+        "action": "BLOCK",
+        "terminatingRuleId": "AWS-AWSManagedRulesCommonRuleSet",
+        "ruleGroupList": [
+            {
+                "ruleGroupId": "AWS#AWSManagedRulesCommonRuleSet",
+                "terminatingRule": {"ruleId": "SizeRestrictions_BODY",
+                                    "action": "BLOCK"},
+            }
+        ],
+        "httpRequest": {"clientIp": "203.0.113.9", "uri": "/upload"},
+    }
+    assert _connector().normalize(record)["mitre_techniques"] == []
+
+
+CLOUDFLARE_EVENT = {
+    "Action": "block",
+    "ClientIP": "198.51.100.9",
+    "ClientRequestHost": "app.example.com",
+    "ClientRequestPath": "/login",
+    "ClientRequestQuery": "a=1",
+    "RayID": "8f1c2d3e4b5a6c7d",
+    "RuleID": "efb7b8c949ac4650a09736fc376e9aee",
+    "Source": "waf",
+    "Description": "SQLi - Generic",
+    "Datetime": "2026-12-27T10:00:00Z",
+    "Kind": "firewall",
+}
+
+
+def test_cloudflare_firewall_event_normalised() -> None:
+    out = _connector().normalize(CLOUDFLARE_EVENT)
+    assert out["product_family"] == "waf"
+    assert out["src_ip"] == "198.51.100.9"
+    assert out["hostname"] == "app.example.com"
+    assert out["request_id"] == "8f1c2d3e4b5a6c7d"
+    assert out["uri"] == "/login?a=1"
+    assert out["severity"] == "high"
+    assert out["title"] == "[WAF] SQLi - Generic"
+    assert out["created_at"] == "2026-12-27T10:00:00Z"
+    # Rule ids are opaque and the description is free text: no guessed ATT&CK.
+    assert out["mitre_techniques"] == []
+
+
+@pytest.mark.parametrize(
+    ("action", "expected"),
+    [("block", "high"), ("connectionclose", "high"),
+     ("managedchallenge", "medium"), ("jschallenge", "medium"),
+     ("log", "low"), ("allow", "info"), ("bypass", "info"),
+     ("somethingnew", "info")],
+)
+def test_cloudflare_action_severity_policy(action: str, expected: str) -> None:
+    record = {"Action": action, "ClientIP": "198.51.100.10", "RayID": "r1",
+              "ClientRequestHost": "app.example.com"}
+    assert _connector().normalize(record)["severity"] == expected
+
+
+def test_cloudflare_legacy_uri_field_supported() -> None:
+    record = {"Action": "block", "ClientIP": "198.51.100.11", "RayID": "r2",
+              "ClientRequestURI": "/legacy?x=1"}
+    out = _connector().normalize(record)
+    assert out["uri"] == "/legacy?x=1"
+    assert out["request_id"] == "r2"
+
+
+def test_cloudflare_non_firewall_payload_not_claimed_as_waf() -> None:
+    # Same host/IP fields without an Action are not firewall events.
+    record = {"ClientIP": "198.51.100.12", "ClientRequestHost": "app.example.com",
+              "RayID": "r3"}
+    assert _connector().normalize(record)["product_family"] == "hids"
+
+
+def test_flat_fields_override_vendor_envelope() -> None:
+    record = dict(MODSEC_RECORD)
+    record["src_ip"] = "192.0.2.77"
+    record["severity"] = "low"
+    out = _connector().normalize(record)
+    assert out["src_ip"] == "192.0.2.77"
+    assert out["severity"] == "low"
+
+
+@pytest.mark.asyncio
+async def test_vendor_envelopes_flow_through_webhook_and_severity_filter() -> None:
+    c = _connector(minimum_severity="high")
+    count_event = dict(AWS_WAF_RECORD)
+    count_event["action"] = "COUNT"
+    assert c.ingest_webhook([AWS_WAF_RECORD, count_event, MODSEC_RECORD, CLOUDFLARE_EVENT]) == 4
+    # Fixed sample timestamps are in 2024/2026; widen the window so the test
+    # does not depend on when it runs.
+    out = await c.fetch_alerts(since_seconds=10**9)
+    families = [o["product_family"] for o in out]
+    assert families == ["waf", "waf", "waf"]
+    assert all(o["severity"] in ("high", "critical") for o in out)

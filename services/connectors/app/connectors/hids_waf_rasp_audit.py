@@ -60,6 +60,7 @@ from typing import Any
 
 import structlog
 
+from app.connectors._ocsf import to_detection_finding
 from app.connectors.base import BaseConnector, Capability, ConnectorSchema, Field, OAuthHints
 
 logger = structlog.get_logger()
@@ -854,3 +855,11 @@ class HidsWafRaspAuditConnector(BaseConnector):
             "created_at": _first(raw.get("time"), raw.get("@timestamp"),
                                  view.get("created_at"), raw.get("timestamp")),
         }
+
+    def to_ocsf_finding(self, alert: dict[str, Any]) -> dict[str, Any]:
+        """Project a normalised alert onto an OCSF 1.10 Detection Finding.
+
+        See :mod:`app.connectors._ocsf` for the field mapping and schema
+        references; the connector contract itself is unchanged.
+        """
+        return to_detection_finding(alert)

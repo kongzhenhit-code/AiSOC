@@ -35,15 +35,17 @@ Design notes
 * **Correlation identity is explicit.** ``request_id`` / ``src_ip`` / ``hostname``
   are surfaced so fusion can join a WAF block, a RASP detection and a HIDS
   alert that describe the same attack across three sensors.
-* **Native WAF/RASP envelopes are decoded.** Four common raw payloads are
+* **Native WAF/RASP envelopes are decoded.** Five common raw payloads are
   unpacked without a pre-processor: ModSecurity v3 JSON audit records
   (``transaction.*``), AWS WAF web-ACL logs (``httpRequest`` /
   ``terminatingRuleId`` / ``ruleGroupList``), Cloudflare Logpush
-  ``firewall_events`` (``ClientIP`` / ``RayID`` / ``Action``) and OpenRASP v1
+  ``firewall_events`` (``ClientIP`` / ``RayID`` / ``Action``), OpenRASP v1
   JSON attack logs (``event_type: "attack"``, ``attack_type``,
-  ``intercept_state``, ``attack_source``, ``plugin_message``). Field names and
-  value semantics were checked against the vendors' documentation and samples
-  on 2026-12-27. Action-derived WAF severity (block → high, challenge →
+  ``intercept_state``, ``attack_source``, ``plugin_message``) and ModSecurity
+  native (text) audit logs (``--<id>-A--`` / ``-B--`` / ``-F--`` / ``-H--``
+  sections with ``Message:`` trailers, parsed by ``_modsec_native``). Field
+  names and value semantics were checked against the vendors' documentation and
+  samples on 2026-12-27. Action-derived WAF severity (block → high, challenge →
   medium, count/log → low, allow → info) is only a fallback when the product
   publishes no severity of its own; ModSecurity numeric severities (0-7) and
   its ``attack-*`` tags are used directly.
@@ -62,6 +64,9 @@ from typing import Any
 
 import structlog
 
+from app.connectors._modsec_native import (SEVERITY_RANK as _MODSEC_RANKS,
+                                            attack_class_labels,
+                                            parse_native_audit)
 from app.connectors.base import BaseConnector, Capability, ConnectorSchema, Field, OAuthHints
 
 logger = structlog.get_logger()
@@ -688,10 +693,60 @@ def _openrasp_view(raw: dict[str, Any]) -> dict[str, Any] | None:
     }
 
 
+def _modsecurity_native_view(raw: dict[str, Any]) -> dict[str, Any] | None:
+    """Decode a ModSecurity native (text) audit log carried in a string field.
+
+    Forwarders often ship the classic multi-section audit log verbatim; the
+    parser lives in :mod:`app.connectors._modsec_native`. A record is only
+    claimed when it contains audit sections and at least one descriptor-bearing
+    ``Message:`` line inside section H. The highest-severity message becomes
+    the alert title; all message texts contribute to the description and
+    ``attack-*`` tags across messages contribute ATT&CK labels.
+    """
+    parsed = None
+    for value in raw.values():
+        if isinstance(value, str) and "Message:" in value and "--" in value:
+            parsed = parse_native_audit(value)
+            if parsed:
+                break
+    if not parsed:
+        return None
+    messages = parsed["messages"]
+    primary = max(messages, key=lambda m: _MODSEC_RANKS.get(m.get("severity") or "", -1))
+    labels: list[str] = []
+    for message in messages:
+        labels.extend(attack_class_labels(message.get("tags") or []))
+    description_parts: list[str] = []
+    for message in messages[:3]:
+        text = message.get("message") or ""
+        rid = message.get("rule_id")
+        if text:
+            description_parts.append(f"{text} [rule {rid}]" if rid not in (None, "") else text)
+    rule_id = primary.get("rule_id")
+    title = primary.get("message") or (f"ModSecurity rule {rule_id}" if rule_id else None)
+    unique_ids = [m.get("unique_id") for m in messages if m.get("unique_id")]
+    request_id = primary.get("unique_id") or (unique_ids[0] if unique_ids else None)
+    return {
+        "family": "waf",
+        "src_ip": parsed.get("src_ip"),
+        "hostname": primary.get("hostname") or parsed.get("host"),
+        "request_id": request_id,
+        "uri": primary.get("uri") or parsed.get("request_uri"),
+        "rule_id": rule_id,
+        "title": title,
+        "description": "; ".join(description_parts) or None,
+        "severity": primary.get("severity"),
+        "labels": labels,
+        "created_at": None,
+        "event_id": request_id,
+    }
+
+
 def _vendor_view(raw: dict[str, Any]) -> dict[str, Any] | None:
     """First recognised native WAF/RASP envelope in ``raw``, or None."""
     for extractor in (_modsecurity_view, _aws_waf_view,
-                      _cloudflare_firewall_view, _openrasp_view):
+                      _cloudflare_firewall_view, _openrasp_view,
+                      _modsecurity_native_view):
         view = extractor(raw)
         if view:
             return view

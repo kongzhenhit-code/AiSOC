@@ -169,8 +169,13 @@ _HIDS_SEVERITY = {
 }
 _WAF_SEVERITY = {
     "critical": "critical",
+    "emergency": "critical",
+    "alert": "critical",
     "high": "high",
+    "error": "high",
     "medium": "medium",
+    "warning": "medium",
+    "warn": "medium",
     "low": "low",
     "info": "info",
     "informational": "info",
@@ -179,10 +184,17 @@ _WAF_SEVERITY = {
 }
 _RASP_SEVERITY = {
     "critical": "critical",
+    "emergency": "critical",
+    "alert": "critical",
     "high": "high",
+    "error": "high",
     "medium": "medium",
+    "warning": "medium",
+    "warn": "medium",
     "low": "low",
+    "notice": "low",
     "info": "info",
+    "informational": "info",
 }
 
 _SEVERITY_ORDER = ("info", "low", "medium", "high", "critical")

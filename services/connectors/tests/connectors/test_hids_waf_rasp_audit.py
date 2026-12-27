@@ -846,3 +846,30 @@ def test_openrasp_project_to_ocsf() -> None:
     obs = {o["name"]: o["value"] for o in event["observables"]}
     assert obs["src_endpoint.ip"] == "203.0.113.50"
     assert obs["device.hostname"] == "shop-host"
+
+
+@pytest.mark.parametrize("label,tier", [
+    ("emergency", "critical"), ("alert", "critical"), ("error", "high"),
+    ("warning", "medium"), ("warn", "medium"),
+])
+def test_waf_syslog_style_severity_synonyms(label, tier) -> None:
+    out = HidsWafRaspAuditConnector(product_type="waf").normalize(
+        {"title": "blocked request", "severity": label})
+    assert out["severity"] == tier
+
+
+@pytest.mark.parametrize("label,tier", [
+    ("emergency", "critical"), ("alert", "critical"), ("error", "high"),
+    ("warning", "medium"), ("warn", "medium"), ("notice", "low"),
+    ("informational", "info"),
+])
+def test_rasp_severity_synonyms_align_with_hids(label, tier) -> None:
+    out = HidsWafRaspAuditConnector(product_type="rasp").normalize(
+        {"title": "blocked request", "severity": label})
+    assert out["severity"] == tier
+
+
+def test_waf_notice_remains_info_for_backward_compat() -> None:
+    out = HidsWafRaspAuditConnector(product_type="waf").normalize(
+        {"title": "allowed", "severity": "notice"})
+    assert out["severity"] == "info"

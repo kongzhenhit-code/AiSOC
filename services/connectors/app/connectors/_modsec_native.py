@@ -46,6 +46,18 @@ _SEVERITY_BY_LABEL = {
     "info": "info",
     "debug": "info",
 }
+# ModSecurity also emits numeric severity codes (0-7, same order as the
+# labels above); CRS rules on 2.x/3.x commonly log ``[severity "2"]``.
+_SEVERITY_BY_CODE = {
+    "0": "critical",
+    "1": "critical",
+    "2": "critical",
+    "3": "high",
+    "4": "medium",
+    "5": "low",
+    "6": "info",
+    "7": "info",
+}
 SEVERITY_RANK = {
     "critical": 4,
     "high": 3,
@@ -134,10 +146,11 @@ def parse_message_line(line: str) -> dict[str, Any] | None:
         return None
     tags = descriptors.get("tag", [])
     label = (descriptors.get("severity") or [""])[0].strip().lower()
+    severity = _SEVERITY_BY_LABEL.get(label) or _SEVERITY_BY_CODE.get(label)
     return {
         "rule_id": (descriptors.get("id") or [None])[0],
         "message": (descriptors.get("msg") or [None])[0],
-        "severity": _SEVERITY_BY_LABEL.get(label),
+        "severity": severity,
         "severity_label": label or None,
         "tags": tags,
         "data": (descriptors.get("data") or [None])[0],
@@ -195,6 +208,7 @@ def attack_class_labels(tags: list[str]) -> list[str]:
             if label:
                 labels.append(label)
     return labels
+
 
 def split_transactions(text: str) -> list[str]:
     """Split a concatenated native audit log into per-transaction bodies.

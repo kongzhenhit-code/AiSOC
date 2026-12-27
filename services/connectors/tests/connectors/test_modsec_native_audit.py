@@ -248,3 +248,40 @@ def test_ingest_webhook_single_transaction_not_split() -> None:
 def test_ingest_webhook_non_waf_mode_does_not_split() -> None:
     c = HidsWafRaspAuditConnector(product_type="hids")
     assert c.ingest_webhook({"log": MULTI_LOG}) == 1
+
+
+@pytest.mark.parametrize("code,tier", [
+    ("0", "critical"), ("1", "critical"), ("2", "critical"),
+    ("3", "high"), ("4", "medium"), ("5", "low"),
+    ("6", "info"), ("7", "info"),
+])
+def test_numeric_severity_codes_map_like_labels(code, tier) -> None:
+    line = f'Message: Warning. [id "942100"] [msg "SQLi"] [severity "{code}"]'
+    assert parse_message_line(line)["severity"] == tier
+
+
+def test_unknown_numeric_severity_is_none_not_guessed() -> None:
+    line = 'Message: Warning. [id "942100"] [msg "SQLi"] [severity "9"]'
+    assert parse_message_line(line)["severity"] is None
+
+
+def test_connector_handles_crs_numeric_severity_audit_log() -> None:
+    log = (
+        "----------------------------------------------------------------\n"
+        "--a1b2c3d4-A--\n"
+        "198.51.100.7 44444 10.0.0.2 443\n"
+        "--a1b2c3d4-B--\n"
+        "POST /login HTTP/1.1\n"
+        "Host: shop.example.com\n"
+        "--a1b2c3d4-F--\n"
+        "HTTP/1.1 403 Forbidden\n"
+        "--a1b2c3d4-H--\n"
+        "Message: Access denied with code 403 (phase 2). [file \"/etc/crs/rules/REQUEST-942-APPLICATION-ATTACK-SQLI.conf\"] "
+        "[line \"57\"] [id \"942100\"] [msg \"SQL Injection Attack Detected via libinjection\"] "
+        "[severity \"2\"] [tag \"attack-sqli\"] [hostname \"shop.example.com\"] "
+        "[uri \"/login\"] [unique_id \"1700000001\"]\n"
+    )
+    out = HidsWafRaspAuditConnector().normalize({"raw": log})
+    assert out["severity"] == "critical"
+    assert out["src_ip"] == "198.51.100.7"
+    assert out["request_id"] == "1700000001"

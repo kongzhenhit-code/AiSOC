@@ -219,3 +219,53 @@ def test_end_to_end_from_connector_normalised_alert() -> None:
         "http_request.url.url_string": "/login",
     }
     assert event["unmapped"]["request_id"] == "166578148570.017695"
+
+
+def test_base_connector_inherits_ocsf_projection_for_any_connector() -> None:
+    # The projection is a BaseConnector capability: any connector that returns
+    # the normalised alert schema can emit an OCSF Detection Finding without
+    # writing its own adapter.
+    from app.connectors.base import BaseConnector
+
+    assert hasattr(BaseConnector, "to_ocsf_finding")
+
+    from app.connectors import CONNECTOR_REGISTRY
+
+    checked = 0
+    for connector_id, cls in CONNECTOR_REGISTRY.items():
+        if connector_id == "hids_waf_rasp_audit":
+            continue
+        assert callable(getattr(cls, "to_ocsf_finding", None)), connector_id
+        checked += 1
+    assert checked > 50
+
+
+def test_base_connector_default_projection_on_synthetic_alert() -> None:
+    from app.connectors.base import BaseConnector
+
+    class _Dummy(BaseConnector):
+        connector_id = "dummy_ocsf"
+        connector_name = "Dummy"
+        connector_category = "siem"
+
+        @classmethod
+        def schema(cls):
+            raise NotImplementedError
+
+        def normalize(self, raw):
+            return dict(raw)
+
+        async def fetch_alerts(self, since_seconds=300):
+            return []
+
+        async def test_connection(self):
+            return {"ok": True}
+
+    alert = {"external_id": "x-1", "title": "Suspicious login",
+             "severity": "medium", "src_ip": "198.51.100.9",
+             "created_at": "2026-12-27T12:00:00Z"}
+    event = _Dummy().to_ocsf_finding(alert)
+    assert event["class_uid"] == 2004
+    assert event["severity_id"] == 3
+    assert event["finding_info"]["uid"] == "x-1"
+    assert any(o["name"] == "src_endpoint.ip" for o in event["observables"])

@@ -163,3 +163,88 @@ def test_tier_mapping_for_all_modsec_labels() -> None:
                         ("INFO", "info"), ("DEBUG", "info")]:
         line = f'Message: Warning. [id "1"] [msg "m"] [severity "{label}"]'
         assert parse_message_line(line)["severity"] == tier
+
+
+# ── Multi-transaction native audit logs ────────────────────────────────────
+from app.connectors._modsec_native import split_transactions  # noqa: E402
+
+
+def _txn(boundary: str, ip: str, rule_id: str, severity: str, msg: str,
+         unique_id: str) -> str:
+    return (
+        f"--{boundary}-A--\n{ip} 40000 10.0.0.5 8080\n"
+        f"--{boundary}-B--\nGET /p/{unique_id} HTTP/1.1\nHost: app.local\n"
+        f"--{boundary}-H--\n"
+        f'Message: Warning. [id "{rule_id}"] [msg "{msg}"] '
+        f'[severity "{severity}"] [tag "attack-sqli"] '
+        f'[uri "/p/{unique_id}"] [unique_id "{unique_id}"]\n'
+        f"--{boundary}-Z--\n")
+
+
+MULTI_LOG = (
+    _txn("t1", "203.0.113.1", "942100", "CRITICAL", "SQLi A", "uid-1") +
+    _txn("t2", "203.0.113.2", "913100", "NOTICE", "Scanner B", "uid-2"))
+
+
+def test_split_transactions_by_boundary_id() -> None:
+    chunks = split_transactions(MULTI_LOG)
+    assert len(chunks) == 2
+    first, second = parse_native_audit(chunks[0]), parse_native_audit(chunks[1])
+    assert first["src_ip"] == "203.0.113.1"
+    assert first["messages"][0]["unique_id"] == "uid-1"
+    assert second["src_ip"] == "203.0.113.2"
+    assert second["messages"][0]["rule_id"] == "913100"
+
+
+def test_split_transactions_single_transaction_is_one_chunk() -> None:
+    chunks = split_transactions(AUDIT_LOG)
+    assert len(chunks) == 1
+    assert parse_native_audit(chunks[0])["src_ip"] == "203.0.113.9"
+
+
+def test_split_transactions_bare_markers_split_on_new_section_a() -> None:
+    text = AUDIT_LOG.replace("--a1b2-", "--") + AUDIT_LOG.replace("--a1b2-", "--")
+    chunks = split_transactions(text)
+    assert len(chunks) == 2
+    assert all(parse_native_audit(c) for c in chunks)
+
+
+def test_split_transactions_rejects_non_audit_input() -> None:
+    assert split_transactions("") == []
+    assert split_transactions("plain text") == []
+
+
+def test_ingest_webhook_fans_out_multi_transaction_log() -> None:
+    c = _connector()
+    queued = c.ingest_webhook({"log": MULTI_LOG})
+    assert queued == 2
+    assert len(c._buffer) == 2
+    assert c._buffer[0]["log"] != c._buffer[1]["log"]
+
+
+@pytest.mark.asyncio
+async def test_fetch_alerts_returns_one_alert_per_transaction() -> None:
+    c = _connector()
+    c.ingest_webhook({"log": MULTI_LOG})
+    out = await c.fetch_alerts(since_seconds=10**9)
+    assert len(out) == 2
+    by_id = {a["request_id"]: a for a in out}
+    assert set(by_id) == {"uid-1", "uid-2"}
+    assert by_id["uid-1"]["src_ip"] == "203.0.113.1"
+    assert by_id["uid-1"]["severity"] == "critical"
+    assert by_id["uid-1"]["uri"] == "/p/uid-1"
+    assert by_id["uid-2"]["src_ip"] == "203.0.113.2"
+    assert by_id["uid-2"]["severity"] == "low"
+    assert by_id["uid-2"]["title"] == "[WAF] Scanner B"
+    assert by_id["uid-2"]["mitre_techniques"] == ["T1190"]
+
+
+def test_ingest_webhook_single_transaction_not_split() -> None:
+    c = _connector()
+    assert c.ingest_webhook({"log": AUDIT_LOG}) == 1
+    assert c._buffer[0]["log"] == AUDIT_LOG
+
+
+def test_ingest_webhook_non_waf_mode_does_not_split() -> None:
+    c = HidsWafRaspAuditConnector(product_type="hids")
+    assert c.ingest_webhook({"log": MULTI_LOG}) == 1

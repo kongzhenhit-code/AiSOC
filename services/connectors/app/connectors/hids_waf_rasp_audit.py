@@ -66,7 +66,8 @@ import structlog
 
 from app.connectors._modsec_native import (SEVERITY_RANK as _MODSEC_RANKS,
                                             attack_class_labels,
-                                            parse_native_audit)
+                                            parse_native_audit,
+                                            split_transactions)
 from app.connectors.base import BaseConnector, Capability, ConnectorSchema, Field, OAuthHints
 
 logger = structlog.get_logger()
@@ -848,11 +849,35 @@ class HidsWafRaspAuditConnector(BaseConnector):
         return hmac.compare_digest(provided, self._shared_secret)
 
     def ingest_webhook(self, payload: dict[str, Any] | list[dict[str, Any]]) -> int:
-        """Queue audit events from one delivery; return the number queued."""
+        """Queue audit events from one delivery; return the number queued.
+
+        A single record may carry a concatenated ModSecurity native audit log
+        with several transactions (the product appends each transaction to the
+        same file). Such records are split into one queued event per
+        transaction so each alert keeps its own request_id / src_ip / uri.
+        """
         events = payload if isinstance(payload, list) else [payload]
         before = len(self._buffer)
         for ev in events:
-            if isinstance(ev, dict):
+            if not isinstance(ev, dict):
+                continue
+            split_done = False
+            if self._product_type in ("auto", "waf"):
+                for key, value in ev.items():
+                    if not (isinstance(value, str) and "Message:" in value
+                            and "--" in value):
+                        continue
+                    chunks = split_transactions(value)
+                    if len(chunks) > 1 and any(parse_native_audit(c) for c in chunks):
+                        for chunk in chunks:
+                            if not parse_native_audit(chunk):
+                                continue
+                            copy = dict(ev)
+                            copy[key] = chunk
+                            self._buffer.append(copy)
+                        split_done = True
+                        break
+            if not split_done:
                 self._buffer.append(ev)
         return len(self._buffer) - before
 

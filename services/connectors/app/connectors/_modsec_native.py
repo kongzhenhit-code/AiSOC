@@ -195,3 +195,44 @@ def attack_class_labels(tags: list[str]) -> list[str]:
             if label:
                 labels.append(label)
     return labels
+
+def split_transactions(text: str) -> list[str]:
+    """Split a concatenated native audit log into per-transaction bodies.
+
+    ModSecurity appends every transaction to the same audit file, so a
+    forwarder may deliver several consecutive records in one payload. A new
+    chunk starts when the boundary token changes or when a fresh ``A`` section
+    begins after content has already been collected. A single-transaction log
+    is returned as a one-element list.
+    """
+    if not isinstance(text, str) or "--" not in text:
+        return []
+    chunks: list[list[str]] = []
+    chunk_ids: list[str | None] = []
+    saw_boundary = False
+    for raw_line in text.splitlines():
+        line = raw_line.rstrip("\r")
+        boundary = _BOUNDARY_RE.match(line)
+        bare = _BARE_SECTION_RE.match(line) if not boundary else None
+        if boundary or bare:
+            token = boundary.group(1) if boundary else None
+            letter = boundary.group(2) if boundary else bare.group(1)
+            if not chunks:
+                chunks.append([])
+                chunk_ids.append(token)
+            else:
+                current_id = chunk_ids[-1]
+                id_changed = (token is not None and current_id is not None
+                              and token != current_id)
+                new_a = letter == "A" and saw_boundary
+                if id_changed or new_a:
+                    chunks.append([])
+                    chunk_ids.append(token)
+                elif current_id is None and token is not None:
+                    chunk_ids[-1] = token
+            chunks[-1].append(line)
+            saw_boundary = True
+            continue
+        if chunks:
+            chunks[-1].append(line)
+    return ["\n".join(chunk) for chunk in chunks if any(l.strip() for l in chunk)]

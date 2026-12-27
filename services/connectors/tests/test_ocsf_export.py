@@ -83,3 +83,32 @@ def test_cli_defaults_to_stdin_stdout(monkeypatch, capsys) -> None:
     captured = capsys.readouterr()
     assert rc == 0
     assert json.loads(captured.out.strip())["type_uid"] == 200401
+
+
+def test_min_severity_filter_keeps_threshold_and_above() -> None:
+    low = dict(ALERT, external_id="waf-low", severity="low")
+    high = dict(ALERT, external_id="waf-high", severity="high")
+    crit = dict(ALERT, external_id="waf-crit", severity="critical")
+    findings, errors = export.convert_lines(
+        [json.dumps(low), json.dumps(high), json.dumps(crit)],
+        min_severity="high")
+    assert errors == []
+    assert [f["finding_info"]["uid"] for f in findings] == ["waf-high", "waf-crit"]
+
+
+def test_min_severity_filter_drops_unknown_severity() -> None:
+    unknown = {"external_id": "u1", "title": "x"}
+    findings, _ = export.convert_lines([json.dumps(unknown)], min_severity="info")
+    assert findings == []
+
+
+def test_cli_min_severity_option(tmp_path, capsys) -> None:
+    src = tmp_path / "alerts.jsonl"
+    src.write_text(json.dumps(dict(ALERT, severity="info")) + "\n" + json.dumps(ALERT) + "\n",
+                   encoding="utf-8")
+    rc = export.main(["--input", str(src), "--output", "-", "--min-severity", "high"])
+    captured = capsys.readouterr()
+    assert rc == 0
+    lines = captured.out.strip().splitlines()
+    assert len(lines) == 1
+    assert json.loads(lines[0])["finding_info"]["uid"] == "waf-1"

@@ -26,13 +26,21 @@ if _CONNECTOR_PATH not in sys.path:
 
 from app.connectors._ocsf import to_detection_finding  # noqa: E402
 
+#: Minimum-severity filter levels mapped to OCSF ``severity_id`` values.
+_MIN_SEVERITY_ID = {"info": 1, "low": 2, "medium": 3, "high": 4, "critical": 5}
 
-def convert_lines(lines, now_ms=None):
+
+def convert_lines(lines, now_ms=None, min_severity=None):
     """Convert an iterable of JSONL alert lines.
+
+    ``min_severity`` optionally drops findings whose OCSF ``severity_id`` is
+    below the given level (info/low/medium/high/critical); alerts with an
+    unknown severity (id 0) are dropped by any such filter.
 
     Returns ``(findings, errors)`` where ``findings`` are OCSF dicts and
     ``errors`` are human-readable strings for skipped lines.
     """
+    threshold = (_MIN_SEVERITY_ID[min_severity] if min_severity else None)
     findings: list[dict] = []
     errors: list[str] = []
     for line_no, raw_line in enumerate(lines, start=1):
@@ -47,7 +55,10 @@ def convert_lines(lines, now_ms=None):
         if not isinstance(alert, dict):
             errors.append(f"line {line_no}: expected a JSON object")
             continue
-        findings.append(to_detection_finding(alert, now_ms=now_ms))
+        finding = to_detection_finding(alert, now_ms=now_ms)
+        if threshold is not None and finding.get("severity_id", 0) < threshold:
+            continue
+        findings.append(finding)
     return findings, errors
 
 
@@ -60,13 +71,17 @@ def main(argv=None) -> int:
                         help="Output JSONL path (default: stdout).")
     parser.add_argument("--now-ms", type=int, default=None,
                         help="Fallback timestamp in epoch milliseconds for alerts without created_at.")
+    parser.add_argument("--min-severity", choices=sorted(_MIN_SEVERITY_ID),
+                        default=None,
+                        help="Only emit findings at or above this severity tier.")
     args = parser.parse_args(argv)
 
     if args.input == "-":
         lines = sys.stdin.read().splitlines()
     else:
         lines = Path(args.input).read_text(encoding="utf-8").splitlines()
-    findings, errors = convert_lines(lines, now_ms=args.now_ms)
+    findings, errors = convert_lines(lines, now_ms=args.now_ms,
+                                     min_severity=args.min_severity)
     payload = "".join(json.dumps(f, ensure_ascii=False, sort_keys=True) + "\n"
                       for f in findings)
     if args.output == "-":

@@ -1292,3 +1292,21 @@ class BaseConnector(ABC):
             f"connector '{self.connector_id}' does not implement get_resource_config "
             "(T1.2 wires AWS / Azure / GCP / Okta / GitHub specifically)"
         )
+
+    # ----------------------------- OCSF projection ---------------------------
+
+    def to_ocsf_finding(self, alert: dict[str, Any]) -> dict[str, Any]:
+        """Project a normalised alert onto an OCSF 1.10 Detection Finding.
+
+        Every connector inherits this: pass the dict returned by
+        :meth:`normalize` and get back a JSON-serialisable OCSF
+        ``detection_finding`` (class_uid 2004) whose ``unmapped`` block keeps
+        the AiSOC correlations fields. Field mapping and the schema reference
+        live in :mod:`app.connectors._ocsf`; connectors whose vendor payload
+        needs extra context (e.g. the multi-vendor HIDS/WAF/RASP audit
+        connector) may override it, but the default covers any alert that
+        follows AiSOC's normalised schema.
+        """
+        from app.connectors._ocsf import to_detection_finding
+
+        return to_detection_finding(alert)

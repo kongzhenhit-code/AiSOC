@@ -32,6 +32,14 @@ Design notes
   (0-16) are banded onto the five tiers instead of being flattened to ``info``,
   and nested envelopes (``rule.level``, ``agent.name``, ``data.srcip``) are read
   as well as their flattened ``"rule.level"`` form.
+* **CRS 4 anomaly scoring is understood.** Records carrying the CRS 4
+  per-paranoia-level accumulators (``inbound_anomaly_score_pl1..4``, outbound
+  mirror) or the ``blocking_``/``detection_`` aggregates — flat, ``tx.``
+  prefixed or nested under ``tx`` — are graded from the blocking aggregate
+  first; detection-only near-misses never escalate past ``medium``. The
+  variables actually present are surfaced as ``crs_scoring``. Legacy CRS 3
+  ``anomaly_score`` records keep their exact old behaviour. Field names follow
+  the official CRS migration series (part 4, 2026-04-20).
 * **Correlation identity is explicit.** ``request_id`` / ``src_ip`` / ``hostname``
   are surfaced so fusion can join a WAF block, a RASP detection and a HIDS
   alert that describe the same attack across three sensors.
@@ -225,6 +233,112 @@ def _crs_anomaly_severity(score: Any) -> str:
     if value >= 2:
         return "medium"
     return "info"
+
+
+# CRS 4 refactored anomaly scoring (official migration series, part 4,
+# https://coreruleset.org/20260420/migrating-crs-3-to-4-part-4-scoring/):
+# the running total moved from tx.anomaly_score into per-paranoia-level
+# accumulators (tx.inbound_anomaly_score_pl1..pl4 and the outbound mirror),
+# with blocking_/detection_ aggregates computed at evaluation time. Forwarders
+# surface these variables either flat, "tx."-prefixed, or under a "tx" object.
+_CRS4_SCORE_KEYS = (
+    "blocking_anomaly_score",
+    "detection_anomaly_score",
+    "blocking_inbound_anomaly_score",
+    "blocking_outbound_anomaly_score",
+    "detection_inbound_anomaly_score",
+    "detection_outbound_anomaly_score",
+    "inbound_anomaly_score_pl1",
+    "inbound_anomaly_score_pl2",
+    "inbound_anomaly_score_pl3",
+    "inbound_anomaly_score_pl4",
+    "outbound_anomaly_score_pl1",
+    "outbound_anomaly_score_pl2",
+    "outbound_anomaly_score_pl3",
+    "outbound_anomaly_score_pl4",
+)
+
+
+def _score_number(value: Any) -> float | None:
+    """Numeric anomaly-score value, or None. Booleans/garbage never guess."""
+    if value is None or isinstance(value, bool):
+        return None
+    if isinstance(value, (int, float)):
+        return float(value)
+    if isinstance(value, str):
+        try:
+            return float(value.strip())
+        except ValueError:
+            return None
+    return None
+
+
+def _crs4_scoring(raw: dict[str, Any]) -> dict[str, Any] | None:
+    """Collect the CRS 4 scoring variables a record actually carries.
+
+    Only present, numeric variables are surfaced — nothing is inferred or
+    back-filled. Returns ``None`` when the record carries no CRS 4 variable,
+    so legacy CRS 3 ``anomaly_score`` records keep their exact old behaviour.
+    """
+    containers: list[dict[str, Any]] = [raw]
+    tx = raw.get("tx")
+    if isinstance(tx, dict):
+        containers.append(tx)
+    found: dict[str, float] = {}
+    for key in _CRS4_SCORE_KEYS:
+        for container in containers:
+            value = _score_number(container.get(key))
+            if value is None:
+                value = _score_number(container.get(f"tx.{key}"))
+            if value is not None:
+                found[key] = value
+                break
+    if not found:
+        return None
+    view: dict[str, Any] = {"schema": "crs4"}
+    for key in _CRS4_SCORE_KEYS[:6]:
+        if key in found:
+            view[key] = found[key]
+    for direction in ("inbound", "outbound"):
+        pl = {
+            f"pl{i}": found[f"{direction}_anomaly_score_pl{i}"]
+            for i in (1, 2, 3, 4)
+            if f"{direction}_anomaly_score_pl{i}" in found
+        }
+        if pl:
+            view[f"{direction}_anomaly_score_pl"] = pl
+    return view
+
+
+def _crs_blocking_severity(view: dict[str, Any]) -> str:
+    """Severity from CRS 4 aggregates, preferring the blocking verdict.
+
+    The blocking aggregate is what the WAF actually enforces on, so it drives
+    the normal anomaly-score ladder. A detection-only record (a near-miss at
+    reporting level >= 4) never escalates past ``medium``: elevated scores
+    from paranoia levels above the blocking PL are tuning signal, not a
+    confirmed block. Records with only per-PL accumulators stay ``info``.
+    """
+    blocking = view.get("blocking_anomaly_score")
+    if blocking is None:
+        inbound = view.get("blocking_inbound_anomaly_score")
+        outbound = view.get("blocking_outbound_anomaly_score")
+        if inbound is not None or outbound is not None:
+            blocking = (inbound or 0.0) + (outbound or 0.0)
+    if blocking is not None:
+        return _crs_anomaly_severity(blocking)
+    detection = view.get("detection_anomaly_score")
+    if detection is None:
+        inbound = view.get("detection_inbound_anomaly_score")
+        outbound = view.get("detection_outbound_anomaly_score")
+        if inbound is not None or outbound is not None:
+            detection = (inbound or 0.0) + (outbound or 0.0)
+    if detection is None:
+        return "info"
+    tier = _crs_anomaly_severity(detection)
+    if _SEVERITY_ORDER.index(tier) > _SEVERITY_ORDER.index("medium"):
+        return "medium"
+    return tier
 
 
 def _nested(raw: dict[str, Any], path: str) -> Any:
@@ -966,7 +1080,9 @@ class HidsWafRaspAuditConnector(BaseConnector):
         # Heuristic fallback from characteristic fields.
         if raw.get("rasp_type") or (raw.get("attack_type") and raw.get("stacktrace")):
             return "rasp"
-        if raw.get("anomaly_score") is not None or (raw.get("rule_id") and raw.get("uri")):
+        if (_crs4_scoring(raw) is not None
+                or raw.get("anomaly_score") is not None
+                or (raw.get("rule_id") and raw.get("uri"))):
             return "waf"
         return "hids"
 
@@ -978,6 +1094,9 @@ class HidsWafRaspAuditConnector(BaseConnector):
         if family == "waf":
             if label in _WAF_SEVERITY:
                 return _WAF_SEVERITY[label]
+            crs4 = _crs4_scoring(raw)
+            if crs4 is not None:
+                return _crs_blocking_severity(crs4)
             if raw.get("anomaly_score") is not None:
                 return _crs_anomaly_severity(raw.get("anomaly_score"))
             if vendor and vendor.get("severity"):
@@ -1072,7 +1191,7 @@ class HidsWafRaspAuditConnector(BaseConnector):
             ).hexdigest()[:16]
             event_id = digest
 
-        return {
+        normalized = {
             "source": self.connector_id,
             "external_id": f"{family}-{event_id}",
             "title": f"[{family.upper()}] {title}",
@@ -1091,3 +1210,8 @@ class HidsWafRaspAuditConnector(BaseConnector):
             "created_at": _first(raw.get("time"), raw.get("@timestamp"),
                                  view.get("created_at"), raw.get("timestamp")),
         }
+        if family == "waf":
+            crs4 = _crs4_scoring(raw)
+            if crs4 is not None:
+                normalized["crs_scoring"] = crs4
+        return normalized

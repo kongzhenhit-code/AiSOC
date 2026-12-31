@@ -152,3 +152,75 @@ def fuse_alerts(alerts: Iterable[dict[str, Any]],
         groups[bucket_id] = ([(alert, ts)], ts)
         order.append(bucket_id)
     return [_merge(groups[bucket_id][0]) for bucket_id in order]
+
+
+class AlertFuser:
+    """Event-time streaming fuser for live SOC ingestion.
+
+    :func:`fuse_alerts` needs the whole batch in memory. Live pipelines poll a
+    connector repeatedly, so a long-running consumer needs a stateful fuser
+    that keeps only the currently open buckets. ``add`` takes one normalised
+    alert and returns any buckets that just expired; ``flush`` drains the
+    remainder (e.g. at poll end).
+
+    Semantics match :func:`fuse_alerts`: same ``fusion_key`` alerts merge when
+    their timestamps differ from the bucket's first timestamp by at most
+    ``window_seconds``; a timestamp more than one window ahead closes the
+    bucket in creation order and emits the fused alert (highest severity,
+    ATT&CK union, ``fused_count`` / ``fused_first_seen`` / ``fused_last_seen``).
+    An alert without a parseable timestamp stays in its key's current bucket
+    until flushed, and non-dict entries are ignored.
+    """
+
+    def __init__(self, window_seconds: float = 300.0):
+        self.window_seconds = max(0.0, float(window_seconds))
+        self._buckets: dict[int, tuple[list[tuple[dict[str, Any], float | None]], float | None]] = {}
+        self._by_key: dict[str, list[int]] = {}
+        self._next_id = 0
+
+    @property
+    def pending_buckets(self) -> int:
+        """Number of open (not yet emitted) fusion buckets."""
+        return len(self._buckets)
+
+    def add(self, alert: dict[str, Any]) -> list[dict[str, Any]]:
+        """Ingest one alert and return any buckets finalized by it."""
+        if not isinstance(alert, dict):
+            return []
+        key = fusion_key(alert)
+        ts = _epoch(alert.get("created_at"))
+        finalized: list[dict[str, Any]] = []
+        open_ids = self._by_key.get(key, [])
+        keep: list[int] = []
+        for bucket_id in open_ids:
+            group, first_ts = self._buckets[bucket_id]
+            if ts is not None and first_ts is not None and ts - first_ts > self.window_seconds:
+                finalized.append(_merge(group))
+                del self._buckets[bucket_id]
+            else:
+                keep.append(bucket_id)
+        target: int | None = None
+        for bucket_id in keep:
+            group, first_ts = self._buckets[bucket_id]
+            if ts is None or first_ts is None or abs(ts - first_ts) <= self.window_seconds:
+                target = bucket_id
+                break
+        if target is None:
+            target = self._next_id
+            self._next_id += 1
+            self._buckets[target] = ([(alert, ts)], ts)
+            keep.append(target)
+        else:
+            self._buckets[target][0].append((alert, ts))
+        if keep:
+            self._by_key[key] = keep
+        else:
+            self._by_key.pop(key, None)
+        return finalized
+
+    def flush(self) -> list[dict[str, Any]]:
+        """Emit every open bucket in creation order and reset the fuser."""
+        out = [_merge(group) for _, (group, _ts) in sorted(self._buckets.items())]
+        self._buckets.clear()
+        self._by_key.clear()
+        return out
